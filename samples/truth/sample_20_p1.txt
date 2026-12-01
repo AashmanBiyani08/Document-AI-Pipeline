@@ -1,0 +1,26 @@
+CAFE LUMEN
+Shop 4, Example Street, Pune
+GSTIN 27ABCDE0000Z9Z9 (SAMPLE)
+--------------------------------
+Bill: 004127   28-11-2026 18:42
+--------------------------------
+Masala chai
+260.00
+Veg sandwich
+190.00
+Samosa (2 pc)
+140.00
+Bottled water
+240.00
+--------------------------------
+Subtotal
+230.00
+CGST 2.5%
+5.75
+SGST 2.5%
+5.75
+TOTAL
+241.50
+--------------------------------
+UPI paid. Thank you! Visit
+again.

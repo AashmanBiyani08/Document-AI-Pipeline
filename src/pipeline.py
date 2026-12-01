@@ -1,0 +1,539 @@
+"""
+pipeline.py - the document pipeline, version 1.
+
+  1. INTAKE     open a PDF or image, one page at a time (an image = 1 page)
+  2. SORT       measure each page and label it: text / table / scanned / mixed / image / blank
+  3. EXTRACT    text & tables straight from the PDF where real text exists (exact, instant, free)
+                scanned / photo / garbled pages -> OpenCV clean-up -> the OCR LADDER:
+                   a. Tesseract      (fast, ~1-2 s)           - most pages stop here
+                   b. PaddleOCR      (AI, ~3-7 s)             - only if Tesseract is unsure
+                   c. TrOCR          (handwriting AI, per line) - only lines PaddleOCR is still unsure about
+                   d. Claude vision  (optional, paid)          - only if switched on and still unsure
+                   e. flag for a person
+  4. CONFIDENCE every result carries a score; unsure pages are flagged
+  5. LANGUAGE   language of every text block
+  8. OUTPUT     one "final text" per page (with where each line came from) + JSON
+
+  + learning: fixes people make are remembered and applied next time (see learning.py)
+Steps 6 (translate) and 7 (rebuild layout) come in Phase 3.
+"""
+
+import os
+import time
+import unicodedata
+
+import cv2
+import numpy as np
+import pymupdf
+
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+
+VERSION = "1.1"  # bump when results change, so cached results from older code are not reused
+
+# Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
+TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract
+PADDLE_LINE_GOOD = 0.80        # PaddleOCR line score below this -> try the handwriting model
+REVIEW_BELOW = 75              # final page confidence below this -> flag for a person
+PADDLE_MAX_SIDE = 1800         # PaddleOCR reads a smaller picture: ~5x faster, same accuracy in tests
+
+# ------------------------------------------------------------------ 1. INTAKE
+
+def open_document(data: bytes, filename: str) -> pymupdf.Document:
+    ext = filename.rsplit(".", 1)[-1].lower()
+    doc = pymupdf.open(stream=data, filetype=ext)
+    if not doc.is_pdf:
+        doc = pymupdf.open("pdf", doc.convert_to_pdf())
+    return doc
+
+
+def page_image(page, max_side=3500, dpi=300):
+    """Render a page as a grayscale picture (numpy array)."""
+    zoom = min(dpi / 72, max_side / max(page.rect.width, page.rect.height))
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width).copy()
+
+
+def png_bytes(gray):
+    return cv2.imencode(".png", gray)[1].tobytes()
+
+
+# ------------------------------------------------------------------ 2. SORT
+
+SCRIPTS = {"Devanagari": (0x0900, 0x097F), "Tamil": (0x0B80, 0x0BFF), "Chinese": (0x4E00, 0x9FFF)}
+
+
+def script_of(ch):
+    cp = ord(ch)
+    for name, (lo, hi) in SCRIPTS.items():
+        if lo <= cp <= hi:
+            return name
+    if ch.isalpha() and cp < 0x0250:
+        return "Latin"
+    return None
+
+
+def garbled_share(text):
+    """Share of Indian-script words that mix in letters from another alphabet (broken text layer)."""
+    indic = bad = 0
+    for word in text.split():
+        scripts = {script_of(c) for c in word} - {None}
+        weird = any(0x00A0 <= ord(c) <= 0x02FF or 0xE000 <= ord(c) <= 0xF8FF for c in word)
+        if scripts & {"Devanagari", "Tamil"}:
+            indic += 1
+            bad += bool(weird or "Latin" in scripts)
+    return bad / indic if indic >= 5 else 0.0
+
+
+def image_cover(page):
+    r = page.rect
+    grid = np.zeros((int(r.height) + 1, int(r.width) + 1), dtype=bool)
+    for info in page.get_image_info():
+        b = pymupdf.Rect(info["bbox"]) & r
+        if not b.is_empty:
+            grid[int(b.y0 - r.y0):int(b.y1 - r.y0), int(b.x0 - r.x0):int(b.x1 - r.x0)] = True
+    return float(grid.mean())
+
+
+def measure(page):
+    text = page.get_text()
+    tables = [t for t in page.find_tables().tables if t.row_count >= 2 and t.col_count >= 2]
+    return {"chars": sum(1 for c in text if not c.isspace()), "image_cover": round(image_cover(page), 3),
+            "tables": len(tables), "garbled_share": round(garbled_share(text), 3)}, tables
+
+
+def sort_page(m):
+    """Hand-written rules. learning.py can replace them with a model trained on corrections."""
+    if m["chars"] == 0 and m["image_cover"] < 0.01:
+        return "blank", "no text and no pictures"
+    if m["chars"] < 20 and m["image_cover"] >= 0.8:
+        return "scanned", f"almost no text ({m['chars']} chars) and {m['image_cover']:.0%} covered by a picture"
+    if m["image_cover"] >= 0.2:
+        return "mixed", f"real text ({m['chars']} chars) plus pictures covering {m['image_cover']:.0%}"
+    if m["tables"]:
+        return "table", f"{m['tables']} table grid(s) found by their ruling lines"
+    return "text", f"{m['chars']} chars of real text, no pictures, no table grid"
+
+
+# ------------------------------------------------------------------ 3. EXTRACT (digital)
+
+def extract_blocks(page):
+    blocks = []
+    for x0, y0, x1, y1, text, _, kind in page.get_text("blocks", sort=True):
+        text = text.strip()
+        if kind == 0 and text:
+            blocks.append({"text": text, "bbox": [round(v) for v in (x0, y0, x1, y1)], "language": detect_language(text)})
+    return blocks
+
+
+def extract_tables(tables):
+    return [{"bbox": [round(v) for v in t.bbox], "rows": [[c or "" for c in row] for row in t.extract()]}
+            for t in tables]
+
+
+# ------------------------------------------------------------------ 3. EXTRACT (scanned): clean-up
+
+def clean_scan(gray):
+    """Remove specks (median blur), then pure black-and-white (Otsu picks the cut-off)."""
+    return cv2.threshold(cv2.medianBlur(gray, 3), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+
+
+def find_tilt(bw):
+    """Turn in small steps; where text rows line up best, the row pattern is sharpest."""
+    ink = 255 - bw
+    small = cv2.resize(ink, (800, max(1, int(800 * ink.shape[0] / ink.shape[1]))))
+    h, w = small.shape
+
+    def sharpness(a):
+        turned = cv2.warpAffine(small, cv2.getRotationMatrix2D((w / 2, h / 2), a, 1), (w, h))
+        rows = turned.sum(axis=1).astype(float)
+        return ((rows[1:] - rows[:-1]) ** 2).sum()
+    rough = max(np.arange(-10, 10.01, 0.5), key=sharpness)
+    return float(max(np.arange(rough - 0.5, rough + 0.51, 0.05), key=sharpness))
+
+
+def rotate(img, angle):
+    h, w = img.shape
+    return cv2.warpAffine(img, cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0), (w, h),
+                          flags=cv2.INTER_LINEAR, borderValue=255)
+
+
+OSD_SCRIPT_TO_LANG = {"Devanagari": "hin", "Tamil": "tam", "Han": "chi_sim", "HanS": "chi_sim", "Latin": "eng"}
+LANG_NAMES = {"eng": "English", "hin": "Hindi", "tam": "Tamil", "chi_sim": "Chinese"}
+
+
+def orientation(bw):
+    import pytesseract
+    try:
+        osd = pytesseract.image_to_osd(bw, output_type=pytesseract.Output.DICT)
+        return osd["rotate"], osd["script"], osd["orientation_conf"]
+    except Exception:  # noqa: BLE001  (too little text to decide)
+        return 0, None, 0.0
+
+
+def find_paper(gray):
+    """Phone photo of a document lying on a table: cut the (light) paper out of the (darker) background.
+    Normal scans fill the whole frame, so nothing happens to them. Returns (picture, was_cut)."""
+    scale = 800 / max(gray.shape)
+    small = cv2.GaussianBlur(cv2.resize(gray, None, fx=scale, fy=scale), (9, 9), 0)
+    _, mask = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return gray, False
+    c = max(contours, key=cv2.contourArea)
+    share = cv2.contourArea(c) / mask.size
+    (_, _), (rw, rh), _ = cv2.minAreaRect(c)
+    rectangular = cv2.contourArea(c) / max(1.0, rw * rh)
+    x, y, w, h = cv2.boundingRect(c)
+    H, W = mask.shape
+    edges = sum([x <= 0.02 * W, y <= 0.02 * H, x + w >= 0.98 * W, y + h >= 0.98 * H])
+    if not (0.08 <= share <= 0.85 and rectangular >= 0.85 and edges <= 1):
+        return gray, False
+    paper = np.zeros_like(mask)
+    cv2.drawContours(paper, [c], -1, 255, -1)
+    paper = cv2.resize(paper, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+    out = gray.copy()
+    out[paper == 0] = 255  # paint the table/background white
+    m = 10
+    x0, y0 = max(0, int((x - m) / scale)), max(0, int((y - m) / scale))
+    x1, y1 = min(gray.shape[1], int((x + w + m) / scale)), min(gray.shape[0], int((y + h + m) / scale))
+    return out[y0:y1, x0:x1].copy(), True
+
+
+def prepare(page):
+    """Cut out the paper (photos), clean the picture, turn it upright, straighten the tilt."""
+    gray, cut = find_paper(page_image(page))
+    bw = clean_scan(gray)
+    turn, script, osd_conf = orientation(bw)
+    if turn in (90, 180, 270) and osd_conf >= 2:
+        k = {90: 3, 180: 2, 270: 1}[turn]
+        gray, bw = np.rot90(gray, k).copy(), np.rot90(bw, k).copy()
+    else:
+        turn = 0
+    tilt = find_tilt(bw)
+    gray = rotate(gray, tilt)
+    return {"gray": gray, "bw": clean_scan(gray), "turn": turn, "tilt": -tilt, "script": script, "osd_conf": osd_conf,
+            "paper_cut": cut}
+
+
+# ------------------------------------------------------------------ 3. the OCR engines (each returns lines)
+
+_MODELS = {}  # OCR models are slow to load, so keep them after the first use
+
+
+TESSERACT_TIMEOUT = 6  # seconds; on very noisy pages Tesseract can grind for 20 s+ and still fail
+
+
+def tesseract_lines(bw, lang, psm):
+    import pytesseract
+    try:
+        d = pytesseract.image_to_data(bw, lang=lang if lang == "eng" else f"{lang}+eng", config=f"--psm {psm}",
+                                      output_type=pytesseract.Output.DICT, timeout=TESSERACT_TIMEOUT)
+    except RuntimeError:  # took too long -> treat as "unsure", the ladder moves on
+        return []
+    lines = {}
+    for i, word in enumerate(d["text"]):
+        if word.strip() and float(d["conf"][i]) >= 0:
+            key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
+            ln = lines.setdefault(key, {"words": [], "confs": [], "box": [1e9, 1e9, 0, 0]})
+            ln["words"].append(word)
+            ln["confs"].append(float(d["conf"][i]))
+            b = ln["box"]
+            b[0], b[1] = min(b[0], d["left"][i]), min(b[1], d["top"][i])
+            b[2], b[3] = max(b[2], d["left"][i] + d["width"][i]), max(b[3], d["top"][i] + d["height"][i])
+    return [{"text": " ".join(v["words"]), "conf": float(np.mean(v["confs"])), "source": "Tesseract",
+             "box": v["box"]} for v in lines.values()]
+
+
+def run_tesseract(bw, lang):
+    """Normal page layout first; if unsure, 'sparse' mode (better for forms, invoices, receipts)."""
+    lines = tesseract_lines(bw, lang, psm=3)
+    # second try only if it was close; below 50% the page is too hard for Tesseract anyway
+    if 50 <= page_conf(lines) < TESSERACT_GOOD_ENOUGH:
+        sparse = tesseract_lines(bw, lang, psm=11)
+        if page_conf(sparse) > page_conf(lines):
+            lines = sparse
+    return lines
+
+
+PADDLE_REC = {"eng": "PP-OCRv6_small_rec", "chi_sim": "PP-OCRv6_small_rec",
+              "hin": "devanagari_PP-OCRv5_mobile_rec", "tam": "ta_PP-OCRv5_mobile_rec"}
+
+
+def run_paddle(gray, lang):
+    from paddleocr import PaddleOCR
+    rec = PADDLE_REC.get(lang, "PP-OCRv6_small_rec")
+    if rec not in _MODELS:
+        _MODELS[rec] = PaddleOCR(text_detection_model_name="PP-OCRv6_small_det", text_recognition_model_name=rec,
+                                 use_doc_orientation_classify=False, use_doc_unwarping=False,
+                                 use_textline_orientation=False)
+    scale = min(1.0, PADDLE_MAX_SIDE / max(gray.shape))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else gray
+    res = _MODELS[rec].predict(cv2.cvtColor(small, cv2.COLOR_GRAY2BGR))[0]
+    lines = []
+    for poly, text, score in zip(res["rec_polys"], res["rec_texts"], res["rec_scores"]):
+        if text.strip():
+            x0, y0 = poly.min(0) / scale
+            x1, y1 = poly.max(0) / scale
+            lines.append({"text": text, "conf": 100 * float(score), "source": "PaddleOCR",
+                          "box": [int(x0), int(y0), int(x1), int(y1)]})
+    return lines
+
+
+def run_trocr(gray, line):
+    """Handwriting model on one line crop. Returns (text, confidence 0-100)."""
+    import torch
+    from PIL import Image
+    from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+    name = "microsoft/trocr-small-handwritten"
+    if name not in _MODELS:
+        _MODELS[name] = (TrOCRProcessor.from_pretrained(name), VisionEncoderDecoderModel.from_pretrained(name).eval())
+    proc, model = _MODELS[name]
+    x0, y0, x1, y1 = line["box"]
+    crop = gray[max(0, y0 - 8):y1 + 8, max(0, x0 - 8):x1 + 8]
+    pixels = proc(images=Image.fromarray(crop).convert("RGB"), return_tensors="pt").pixel_values
+    with torch.no_grad():
+        out = model.generate(pixels, max_new_tokens=48, output_scores=True, return_dict_in_generate=True)
+    text = proc.batch_decode(out.sequences, skip_special_tokens=True)[0].strip()
+    probs = [torch.softmax(s, -1).max().item() for s in out.scores]
+    return text, 100 * float(np.mean(probs)) if probs else 0.0
+
+
+def page_conf(lines):
+    """Page confidence = average line confidence, weighted by line length."""
+    if not lines:
+        return 0.0
+    w = np.array([max(1, len(ln["text"])) for ln in lines], dtype=float)
+    return float(np.average([ln["conf"] for ln in lines], weights=w))
+
+
+def sort_lines(lines):
+    """Reading order: group pieces that sit on the same row (e.g. a form label and the handwritten answer
+    next to it, or a receipt item and its price), rows top to bottom, pieces left to right."""
+    rows = []
+    for ln in sorted(lines, key=lambda x: (x["box"][1] + x["box"][3]) / 2):
+        middle = (ln["box"][1] + ln["box"][3]) / 2
+        if rows and min(x["box"][1] for x in rows[-1]) <= middle <= max(x["box"][3] for x in rows[-1]):
+            rows[-1].append(ln)
+        else:
+            rows.append([ln])
+    out = []
+    for i, row in enumerate(rows):
+        for ln in sorted(row, key=lambda x: x["box"][0]):
+            ln["row"] = i
+            out.append(ln)
+    return out
+
+
+def image_quality(prep):
+    """How messy is the picture? Used by the learned router to guess if Tesseract will cope."""
+    gray, bw = prep["gray"], prep["bw"]
+    small = cv2.resize(gray, (600, max(1, int(600 * gray.shape[0] / gray.shape[1]))))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(255 - bw, connectivity=8)
+    specks = float((stats[1:, cv2.CC_STAT_AREA] < 12).sum()) / (bw.size / 1e6)  # tiny dots per megapixel
+    return {"specks_per_mpx": round(specks, 1), "ink": round(float((bw < 128).mean()), 4),
+            "sharpness": round(float(cv2.Laplacian(small, cv2.CV_64F).var()), 1),
+            "contrast": round(float(small.std()), 1)}
+
+
+def rows_of(lines):
+    """Group lines by row (set by sort_lines): [(row lines), ...] in reading order."""
+    rows = {}
+    for i, ln in enumerate(lines):
+        rows.setdefault(ln.get("row", f"r{i}"), []).append(ln)
+    return list(rows.values())
+
+
+def lines_text(lines):
+    return "\n".join("  ".join(ln["text"] for ln in row) for row in rows_of(lines))
+
+
+def ocr_page(page, mode="Auto", lang="auto", use_claude=False, learner=None):
+    """The OCR ladder. mode: 'Auto' (ladder), 'Tesseract', 'PaddleOCR'."""
+    timings, steps = {}, []
+    t = time.time()
+    prep = prepare(page)
+    quality = image_quality(prep)
+    timings["clean + straighten"] = time.time() - t
+    if prep["paper_cut"]:
+        steps.append("cut the document out of the photo background")
+    if lang == "auto":
+        lang = OSD_SCRIPT_TO_LANG.get(prep["script"], "eng") if prep["script"] else "eng"
+
+    lines = []
+    if mode == "Auto" and learner and learner.skip_tesseract(quality):
+        steps.append("router skipped Tesseract (learned: pages this messy need PaddleOCR)")
+    elif mode in ("Auto", "Tesseract"):
+        t = time.time()
+        lines = run_tesseract(prep["bw"], lang)
+        timings["Tesseract"] = time.time() - t
+        steps.append(f"Tesseract {page_conf(lines):.0f}%")
+        if learner:
+            learner.record_ocr(quality, page_conf(lines))
+    if mode == "PaddleOCR" or (mode == "Auto" and page_conf(lines) < TESSERACT_GOOD_ENOUGH):
+        t = time.time()
+        paddle = run_paddle(prep["gray"], lang)
+        timings["PaddleOCR"] = time.time() - t
+        steps.append(f"PaddleOCR {page_conf(paddle):.0f}%")
+        if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines):
+            lines = paddle
+    if mode == "Auto" and lang == "eng" and lines and lines[0]["source"] == "PaddleOCR":
+        weak = [ln for ln in lines if ln["conf"] < 100 * PADDLE_LINE_GOOD]
+        if weak:
+            t = time.time()
+            better = 0
+            for ln in weak:
+                text, conf = run_trocr(prep["gray"], ln)
+                if text and conf > ln["conf"] + 5:
+                    ln.update(text=text, conf=conf, source="TrOCR (handwriting)")
+                    better += 1
+            timings["TrOCR"] = time.time() - t
+            steps.append(f"TrOCR re-read {len(weak)} weak line(s), improved {better}")
+
+    lines = sort_lines(lines)
+    conf = page_conf(lines)
+    if use_claude and conf < REVIEW_BELOW:
+        import ai
+        if ai.available():
+            t = time.time()
+            ai_text = ai.read_page(png_bytes(prep["gray"]))
+            timings["Claude"] = time.time() - t
+            if ai_text:
+                lines = [{"text": ln, "conf": 90.0, "source": "Claude (AI)", "box": [0, 0, 0, 0], "row": i}
+                         for i, ln in enumerate(x for x in ai_text.splitlines() if x.strip())]
+                conf = 90.0
+                steps.append("Claude vision re-read the page")
+            else:
+                steps.append("Claude could not help (kept the ladder's result)")
+
+    return {"mode": mode, "ocr_language": LANG_NAMES.get(lang, lang), "lines": lines,
+            "text": lines_text(lines), "confidence": round(conf, 1),
+            "words": sum(len(ln["text"].split()) for ln in lines), "steps": steps, "quality": quality,
+            "tilt_fixed_deg": round(prep["tilt"], 2), "turned_deg": prep["turn"],
+            "timings": {k: round(v, 2) for k, v in timings.items()}, "_cleaned_png": png_bytes(prep["bw"])}
+
+
+# ------------------------------------------------------------------ 5. LANGUAGE
+
+def detect_language(text):
+    counts = {}
+    for c in text:
+        s = script_of(c)
+        if s:
+            counts[s] = counts.get(s, 0) + 1
+    if not counts:
+        return "-"
+    top = max(counts, key=counts.get)
+    if top != "Latin":
+        code = {"Devanagari": "hi", "Tamil": "ta", "Chinese": "zh"}[top]
+        return code + "+en" if counts.get("Latin", 0) > 0.3 * sum(counts.values()) else code
+    if counts["Latin"] < 40:
+        return "-"
+    from langdetect import DetectorFactory, detect_langs
+    DetectorFactory.seed = 0
+    try:
+        best = detect_langs(text)[0]
+        return best.lang if best.prob >= 0.85 else "-"
+    except Exception:  # noqa: BLE001
+        return "-"
+
+
+def page_languages(segments):
+    weights = {}
+    for s in segments:
+        for code in detect_language(s["text"]).split("+"):  # short Latin lines already come back as "-"
+            if code != "-":
+                weights[code] = weights.get(code, 0) + len(s["text"])
+    if not weights:  # many short lines (receipts, forms): judge the page as a whole instead
+        whole = "\n".join(s["text"] for s in segments)
+        for code in detect_language(whole).split("+"):
+            if code != "-":
+                weights[code] = len(whole)
+    total = sum(weights.values()) or 1
+    return [c for c, w in sorted(weights.items(), key=lambda kv: -kv[1]) if w / total >= 0.1]
+
+
+# ------------------------------------------------------------------ final text = one answer per page
+
+def _norm_words(text):
+    return set(unicodedata.normalize("NFKC", text).lower().split())
+
+
+def final_segments(result):
+    """Combine direct PDF text and OCR into one list of lines, each tagged with where it came from."""
+    segs = []
+    garbled = result["signals"]["garbled_share"] > 0.05
+    if not garbled:
+        segs += [{"text": b["text"], "source": "PDF text", "conf": 100.0} for b in result["blocks"]]
+    if result["ocr"]:
+        known = _norm_words(" ".join(s["text"] for s in segs))
+        for row in rows_of(result["ocr"]["lines"]):
+            text = "  ".join(ln["text"] for ln in row)
+            words = _norm_words(text)
+            if segs and words and len(words & known) / len(words) > 0.6:
+                continue  # already read exactly from the PDF itself
+            segs.append({"text": text, "source": " + ".join(dict.fromkeys(ln["source"] for ln in row)),
+                         "conf": round(float(np.mean([ln["conf"] for ln in row])), 1)})
+    return segs
+
+
+# ------------------------------------------------------------------ the whole chain for one page
+
+def process_page(page, number, mode="Auto", ocr_lang="auto", use_claude=False, learner=None):
+    """Run the whole chain on one page. learner (learning.Learner) adds everything learned so far."""
+    t0 = time.time()
+    signals, tables = measure(page)
+    page_type, reason = learner.sort(signals) if learner else sort_page(signals)
+    result = {"page": number, "type": page_type, "reason": reason, "signals": signals,
+              "route": [], "blocks": [], "tables": [], "ocr": None, "flags": []}
+
+    if page_type in ("text", "table", "mixed"):
+        result["route"].append("PyMuPDF text")
+        result["blocks"] = extract_blocks(page)
+    if page_type == "table" or (page_type == "text" and tables):
+        result["route"].append("PyMuPDF tables")
+        result["tables"] = extract_tables(tables)
+
+    garbled = signals["garbled_share"] > 0.05
+    if page_type in ("scanned", "mixed") or garbled:
+        if garbled:
+            result["reason"] += f"; but {signals['garbled_share']:.0%} of Indian-script words are garbled -> OCR"
+            if ocr_lang == "auto":
+                text = page.get_text()
+                ocr_lang = "tam" if sum(script_of(c) == "Tamil" for c in text) > \
+                    sum(script_of(c) == "Devanagari" for c in text) else "hin"
+        result["ocr"] = ocr_page(page, mode, ocr_lang, use_claude, learner)
+        result["route"].append("OpenCV clean-up → " + " → ".join(result["ocr"]["steps"]))
+        if learner:
+            fixed = 0
+            for ln in result["ocr"]["lines"]:
+                ln["text"], n = learner.fix_text(ln["text"])
+                fixed += n
+            if fixed:
+                result["ocr"]["text"] = lines_text(result["ocr"]["lines"])
+                result["route"].append(f"{fixed} learned word fix(es) applied")
+        # A full-page picture with hardly any words is a photo/graphic, not a scanned document
+        if page_type == "scanned" and result["ocr"]["words"] < 15:
+            page_type = result["type"] = "image"
+            result["reason"] = (f"full-page picture, but OCR found only {result['ocr']['words']} words "
+                                "-> a photo/graphic, not a scanned document")
+        if result["ocr"]["confidence"] < REVIEW_BELOW:
+            result["flags"].append(f"low OCR confidence ({result['ocr']['confidence']:.0f}%) - check by hand")
+
+    if page_type == "blank":
+        result["flags"].append("blank page - skipped")
+    result["segments"] = final_segments(result)
+    result["final_text"] = "\n".join(s["text"] for s in result["segments"])
+    result["languages"] = page_languages(result["segments"])
+    result["seconds"] = round(time.time() - t0, 2)
+    return result
+
+
+def to_json_ready(results):
+    out = []
+    for r in results:
+        r = dict(r)
+        if r.get("ocr"):
+            r["ocr"] = {k: v for k, v in r["ocr"].items() if not k.startswith("_")}
+        out.append(r)
+    return out

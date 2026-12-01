@@ -4,7 +4,7 @@ Takes PDFs and images, sorts every page (text / table / scanned / mixed / image 
 tables with the right tool, reads scans and photos with an OCR "ladder", works out the language, learns from
 corrections, and can summarise the document. Translation and layout rebuilding come next (Phase 3).
 
-Every decision, with the numbers behind it: `notes/decision_log.md`
+Project plan (goals, timeline, targets): `Plan.docx` · Every decision, with the numbers behind it: `notes/decision_log.md`
 
 ## How it works (one page)
 ```

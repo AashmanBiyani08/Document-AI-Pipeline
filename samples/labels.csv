@@ -1,0 +1,30 @@
+file,page,page_type,language,notes
+sample_01.pdf,1,text,en,Single-page digital text. Easiest case: direct extraction.
+sample_02.pdf,1,text,en,Multi-page text. Repeating header/footer + page number should be detected and dropped.
+sample_02.pdf,2,text,en,Multi-page text. Repeating header/footer + page number should be detected and dropped.
+sample_02.pdf,3,text,en,Multi-page text. Repeating header/footer + page number should be detected and dropped.
+sample_02.pdf,4,text,en,Multi-page text. Repeating header/footer + page number should be detected and dropped.
+sample_03.pdf,1,text,en,"Two-column layout. Reading order must be left column then right column, not line-by-line across."
+sample_04.pdf,1,table,en,Bordered invoice table with header + totals rows. Grid lines present (Camelot 'lattice').
+sample_05.pdf,1,table,en,Bank statement page 1 of 2. Table continues on next page.
+sample_05.pdf,2,table,en,Bank statement page 2. Same table continues with repeated header - must be stitched to page 1.
+sample_06.pdf,1,table,en,Borderless table (no grid lines). Columns found only by alignment (Camelot 'stream').
+sample_07.pdf,1,scanned,en,"Clean scan (200 dpi, tiny tilt, light grain). No text layer. OCR should be near-perfect."
+sample_08.pdf,1,scanned,en,"Scanned invoice WITH a bordered table, skewed -3.5 deg, noisy, speckled, yellowed. Needs deskew + denoise before OCR; table grid must be found in the image."
+sample_09.pdf,1,scanned,en,"Very poor scan: 110 dpi, blur, grain, specks, faded, JPEG artefacts. Hard for OCR but still human-readable. Expect lower OCR confidence -> may need review."
+sample_09.pdf,2,scanned,en,"Poor scan AND sideways (content rotated 90 deg, landscape page). Needs orientation detection."
+sample_10.pdf,1,mixed,en,"Image-heavy brochure: logo + 3 photos with headline text BAKED INTO the pictures, plus a little real text. Real text via PyMuPDF; text inside images needs OCR."
+sample_11.pdf,1,text,en,"Mixed file, page 1: normal digital text."
+sample_11.pdf,2,scanned,en,"Mixed file, page 2: scanned page (image only)."
+sample_11.pdf,3,table,en,"Mixed file, page 3: digital bordered table."
+sample_11.pdf,4,image,en,"Mixed file, page 4: full-page photo with a caption baked in. Not a scan of a document."
+sample_11.pdf,5,blank,none,"Mixed file, page 5: blank page - should be skipped."
+sample_12.pdf,1,text,hi,Hindi (Devanagari) digital text. Text layer EXISTS but conjuncts/matras extract garbled (common in real Indic PDFs). Needs a text-quality check + OCR fallback.
+sample_13.pdf,1,table,hi+en,"Hindi + English in the same paragraphs and in table cells, plus a bordered table. Language must be detected per block, not per page. Hindi parts extract partly garbled."
+sample_14.pdf,1,scanned,hi,"Scanned Hindi notice (tilted, noisy). Tests Devanagari OCR (Tesseract 'hin', PaddleOCR, EasyOCR)."
+sample_15.pdf,1,table,zh+en,Chinese supplier invoice (Simplified Chinese with some English) + bordered table + red company stamp image overlapping the signature area. Stamp text is inside an image.
+sample_16.pdf,1,table,fr+es+de,"Same product in French, Spanish and German sections + small table. Accented letters (é ñ ß ü). Language detection must split by section."
+sample_17.pdf,1,text,ta,Tamil digital text. Text layer EXISTS but extracts garbled (same issue as sample_12). Needs a text-quality check + OCR fallback.
+sample_18.pdf,1,scanned,en,"Printed form filled in by HAND (handwriting-style font, blue ink), scanned. Printed labels OCR fine; handwritten values need the handwriting route."
+sample_19.pdf,1,table,en,"KYC form (key/value table) with FAKE Aadhaar 0000 1111 2222, PAN ABCDE1234F, phone +91 98765 43210, a/c 000012345678, IFSC FAKE0001234, email. Ground truth for PII masking. SAMPLE watermark."
+sample_20.jpg,1,scanned,en,"Phone PHOTO of a thermal receipt on a table: turned 7 deg, shadow, uneven light, background. Image input = 1 page. Needs crop + deskew before OCR."

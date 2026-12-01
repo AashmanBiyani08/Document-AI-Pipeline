@@ -1,0 +1,19 @@
+# Python environment (2 GB) - rebuild with: pip install -r requirements.txt
+.venv/
+__pycache__/
+*.pyc
+
+# Made by the scripts
+output/
+# What the system learned + text of processed documents (private)
+data/
+
+# Personal files kept out of the public repo
+Plan.docx
+PHOTO-*.jpg
+~$*
+
+# Secrets and editor/tool files
+.env
+.DS_Store
+.claude/

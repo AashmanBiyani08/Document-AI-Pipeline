@@ -1,0 +1,243 @@
+"""
+check_tools.py - checks that every tool is installed AND does its job on our samples.
+
+Each check runs one tool on the sample that was made to test it, then prints:
+  PASS / FAIL, how long it took, and a short result (for OCR: how close the text is to the right answer).
+
+Pictures made along the way (cleaned-up scans etc.) are saved in output/check_tools/ so you can look at them.
+
+Run it from the project folder:   python src/check_tools.py
+Run just some checks:             python src/check_tools.py tesseract camelot
+The first run of PaddleOCR / TrOCR downloads their models (a few minutes, once only).
+"""
+
+import difflib
+import re
+import shutil
+import sys
+import time
+import warnings
+from pathlib import Path
+
+warnings.filterwarnings("ignore")
+
+ROOT = Path(__file__).resolve().parent.parent
+SAMPLES = ROOT / "samples"
+OUT = ROOT / "output" / "check_tools"
+OUT.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import pymupdf  # noqa: E402
+from make_samples import HINDI, LOREM  # noqa: E402  (the exact text we put in the samples)
+
+# The right answers for the OCR checks (what is printed on the page)
+TRUTH_07 = ("Riverstone Housing Society Notice of Annual General Meeting " + " ".join(LOREM[:4]) +
+            " All members are requested to attend on Sunday, 14 December 2026 at 10:30 am in the "
+            "community hall. Please bring your membership card. Secretary")
+TRUTH_14 = "सूचना " + " ".join(HINDI * 2)
+
+
+# --------------------------------------------------------------------------- helpers
+def page_png(sample, page=1, dpi=300):
+    """Turn one PDF page into a PNG file (OCR tools read pictures, not PDFs)."""
+    path = OUT / f"{Path(sample).stem}_p{page}.png"
+    if not path.exists() or path.stat().st_mtime < (SAMPLES / sample).stat().st_mtime:  # redo if sample changed
+        pymupdf.open(SAMPLES / sample)[page - 1].get_pixmap(dpi=dpi).save(path)
+    return str(path)
+
+
+def similarity(found, truth):
+    """0-100%: how close the OCR text is to the right answer (spaces/case ignored)."""
+    norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()  # noqa: E731
+    return 100 * difflib.SequenceMatcher(None, norm(found), norm(truth), autojunk=False).ratio()
+
+
+RESULTS = []
+
+
+def check(name, tool):
+    """Decorator: runs a check, times it, catches errors so one failure doesn't stop the rest."""
+    def wrap(fn):
+        def run():
+            print(f"\n=== {name} ===")
+            t = time.time()
+            try:
+                ok, summary = fn()
+            except Exception as e:  # noqa: BLE001
+                ok, summary = False, f"ERROR: {type(e).__name__}: {str(e).splitlines()[0][:150]}"
+            secs = time.time() - t
+            print(f"{'PASS' if ok else 'FAIL'}  ({secs:.1f}s)  {summary}")
+            RESULTS.append((tool, name, ok, secs, summary))
+        run.tool = tool
+        return run
+    return wrap
+
+
+# --------------------------------------------------------------------------- checks
+def clean_scan(gray):
+    """Remove specks (median blur) then make the page pure black-and-white (Otsu picks the cut-off)."""
+    import cv2
+    return cv2.threshold(cv2.medianBlur(gray, 3), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+
+
+def find_tilt(bw):
+    """Turn the page in small steps; the angle where the text rows line up best gives the sharpest
+    pattern of dark rows / white gaps. Returns the angle (degrees) that straightens the page."""
+    import cv2
+    import numpy as np
+    ink = 255 - bw
+    small = cv2.resize(ink, (800, int(800 * ink.shape[0] / ink.shape[1])))
+    h, w = small.shape
+
+    def sharpness(angle):
+        turned = cv2.warpAffine(small, cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1), (w, h))
+        rows = turned.sum(axis=1).astype(float)
+        return ((rows[1:] - rows[:-1]) ** 2).sum()
+    rough = max(np.arange(-10, 10.01, 0.5), key=sharpness)                 # first in 0.5 deg steps
+    return float(max(np.arange(rough - 0.5, rough + 0.51, 0.05), key=sharpness))  # then fine-tune
+
+
+@check("OpenCV: straighten + clean the skewed noisy invoice (sample_08)", "opencv")
+def check_opencv():
+    import cv2
+    gray = cv2.imread(page_png("sample_08.pdf"), cv2.IMREAD_GRAYSCALE)
+    bw = clean_scan(gray)
+    tilt = find_tilt(bw)
+    h, w = bw.shape
+    straight = cv2.warpAffine(bw, cv2.getRotationMatrix2D((w / 2, h / 2), tilt, 1.0), (w, h),
+                              flags=cv2.INTER_NEAREST, borderValue=255)
+    cv2.imwrite(str(OUT / "sample_08_cleaned.png"), straight)
+    ok = abs(abs(tilt) - 3.5) < 0.5  # we tilted it by 3.5 degrees when making it
+    return ok, f"found tilt of {abs(tilt):.2f} deg (true: 3.5), saved output/check_tools/sample_08_cleaned.png"
+
+
+@check("Tesseract: English clean scan (sample_07)", "tesseract")
+def check_tesseract_eng():
+    import pytesseract
+    text = pytesseract.image_to_string(page_png("sample_07.pdf"), lang="eng")
+    score = similarity(text, TRUTH_07)
+    return score > 90, f"text match {score:.1f}%  (target 90%+)  first words: {' '.join(text.split()[:6])}"
+
+
+@check("Tesseract: noisy invoice, raw vs after OpenCV cleanup (sample_08)", "tesseract")
+def check_tesseract_cleanup():
+    import pytesseract
+    words = ["Copperleaf", "Traders", "INVOICE", "Corrugated", "Stretch", "Pallet", "Packing", "Bubble",
+             "Subtotal", "Total", "Harvest", "Lane"]
+    cleaned_path = OUT / "sample_08_cleaned.png"
+    if not cleaned_path.exists():
+        return False, "run the opencv check first"
+    # --psm 11 = "sparse text: find words anywhere" - suits invoices/forms/tables better than the default.
+    # On the raw noisy scan Tesseract can spend ages hunting for text in the grain, so give it 20 s max.
+    try:
+        raw = pytesseract.image_to_string(page_png("sample_08.pdf"), config="--psm 11", timeout=20)
+    except RuntimeError:
+        raw = ""  # gave up
+    clean = pytesseract.image_to_string(str(cleaned_path), config="--psm 11")
+    hit = lambda t: sum(w.lower() in t.lower() for w in words)  # noqa: E731
+    return hit(clean) >= hit(raw) and hit(clean) >= 9, \
+        f"key words found: raw {hit(raw)}/{len(words)}, after cleanup {hit(clean)}/{len(words)}"
+
+
+@check("Tesseract: Hindi scan (sample_14)", "tesseract")
+def check_tesseract_hin():
+    import pytesseract
+    text = pytesseract.image_to_string(page_png("sample_14.pdf"), lang="hin")
+    score = similarity(text, TRUTH_14)
+    return score > 80, f"text match {score:.1f}%  first words: {' '.join(text.split()[:5])}"
+
+
+@check("Tesseract: detect a clean page turned sideways (sample_07 rotated)", "tesseract")
+def check_tesseract_osd_clean():
+    import cv2
+    import numpy as np
+    import pytesseract
+    sideways = np.rot90(cv2.imread(page_png("sample_07.pdf"), cv2.IMREAD_GRAYSCALE)).copy()
+    osd = pytesseract.image_to_osd(sideways, output_type=pytesseract.Output.DICT)
+    return osd["rotate"] in (90, 270), \
+        f"says rotate by {osd['rotate']} deg (confidence {osd['orientation_conf']:.1f}; above ~2 is trustworthy)"
+
+
+@check("Tesseract: detect the poor sideways scan (sample_09 page 2)", "tesseract")
+def check_tesseract_osd():
+    import cv2
+    import pytesseract
+    bw = clean_scan(cv2.imread(page_png("sample_09.pdf", page=2), cv2.IMREAD_GRAYSCALE))
+    osd = pytesseract.image_to_osd(bw, output_type=pytesseract.Output.DICT)
+    return osd["rotate"] in (90, 270), \
+        f"says rotate by {osd['rotate']} deg (confidence {osd['orientation_conf']:.1f}; above ~2 is trustworthy)"
+
+
+@check("PaddleOCR: noisy skewed invoice (sample_08) with the fast 'small' models", "paddleocr")
+def check_paddleocr():
+    import cv2
+    import pipeline as P
+    gray = cv2.imread(page_png("sample_08.pdf"), cv2.IMREAD_GRAYSCALE)
+    text = " ".join(ln["text"] for ln in P.run_paddle(gray, "eng"))
+    truth = (ROOT / "samples" / "truth" / "sample_08_p1.txt").read_text()
+    score = similarity(text, truth)
+    return score > 85, f"text match {score:.1f}% on the page raw Tesseract can't read (target 85%+)"
+
+
+@check("TrOCR: handwriting model reads one handwritten line (sample_18)", "trocr")
+def check_trocr():
+    import cv2
+    import pipeline as P
+    gray = cv2.imread(page_png("sample_18.pdf"), cv2.IMREAD_GRAYSCALE)
+    line = next(ln for ln in P.run_paddle(gray, "eng") if "kavya" in ln["text"].lower())
+    text, conf = P.run_trocr(gray, line)
+    return "kavya" in text.lower(), f"read {text!r} (confidence {conf:.0f}%), the handwritten name is 'Kavya Imaginary'"
+
+
+@check("Camelot: bordered invoice table, lattice mode (sample_04)", "camelot")
+def check_camelot_lattice():
+    import camelot
+    tables = camelot.read_pdf(str(SAMPLES / "sample_04.pdf"), flavor="lattice")
+    df = tables[0].df
+    df.to_csv(OUT / "sample_04_table.csv", index=False)
+    ok = df.shape == (10, 5) and "Corrugated" in df.iloc[1, 1]  # header + 6 items + 3 total rows, 5 columns
+    return ok, f"{len(tables)} table, {df.shape[0]} rows x {df.shape[1]} cols (expected 10 x 5), " \
+               f"row 2 = {list(df.iloc[1])}"
+
+
+@check("Camelot: borderless price list, stream mode (sample_06)", "camelot")
+def check_camelot_stream():
+    import camelot
+    tables = camelot.read_pdf(str(SAMPLES / "sample_06.pdf"), flavor="stream")
+    df = max((t.df for t in tables), key=len)
+    df.to_csv(OUT / "sample_06_table.csv", index=False)
+    found = sum(any("Basmati" in c or "Poha" in c for c in row) for row in df.values.tolist())
+    return found == 2 and df.shape[1] >= 3, f"{df.shape[0]} rows x {df.shape[1]} cols, first and last item found: {found == 2}"
+
+
+@check("pdfplumber: bordered invoice table, for comparison (sample_04)", "pdfplumber")
+def check_pdfplumber_table():
+    import pdfplumber
+    with pdfplumber.open(SAMPLES / "sample_04.pdf") as pdf:
+        rows = pdf.pages[0].extract_table()
+    return len(rows) == 10 and len(rows[0]) == 5, f"{len(rows)} rows x {len(rows[0])} cols (expected 10 x 5)"
+
+
+CHECKS = [check_opencv, check_tesseract_eng, check_tesseract_cleanup, check_tesseract_hin,
+          check_tesseract_osd_clean, check_tesseract_osd,
+          check_paddleocr, check_trocr, check_camelot_lattice, check_camelot_stream,
+          check_pdfplumber_table]
+
+
+def main():
+    wanted = {a.lower() for a in sys.argv[1:]}
+    if "tesseract" in wanted or not wanted:
+        if not shutil.which("tesseract"):
+            print("Tesseract program not found. Install it with:  brew install tesseract tesseract-lang")
+    for c in CHECKS:
+        if not wanted or c.tool in wanted:
+            c()
+    print("\n" + "=" * 78 + "\nSUMMARY\n" + "=" * 78)
+    for tool, name, ok, secs, _ in RESULTS:
+        print(f"{'PASS' if ok else 'FAIL'}  {secs:6.1f}s  {name}")
+    passed = sum(r[2] for r in RESULTS)
+    print(f"\n{passed} of {len(RESULTS)} checks passed.")
+
+
+if __name__ == "__main__":
+    main()

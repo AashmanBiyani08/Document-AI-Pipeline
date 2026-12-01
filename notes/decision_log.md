@@ -144,8 +144,8 @@ In every test it was slower than PaddleOCR (~30 s vs ~5 s per page) and never mo
 Removed the package and its 313 MB of models. (Reinstall: `pip install easyocr` if ever needed.)
 
 ### Answer keys for OCR (`samples/truth/`)
-The exact text printed on each of the 10 scanned/photo pages, written by `make_samples.py`, so OCR can be
-*scored* instead of eyeballed. Bug found and fixed: the Hindi key was first made by extracting PDF text - which
+The exact text printed on each of the 9 scanned/photo pages (10 files: one more holds just the handwritten
+answers of sample_18), written by `make_samples.py`, so OCR can be *scored* instead of eyeballed. Bug found and fixed: the Hindi key was first made by extracting PDF text - which
 garbles Hindi (the very problem we found earlier) - so correct OCR was marked wrong. The Hindi key now uses the
 original sentences. Lesson: never build an answer key with the tool being tested.
 

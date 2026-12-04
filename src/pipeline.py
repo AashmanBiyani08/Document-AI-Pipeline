@@ -280,6 +280,12 @@ def run_paddle(gray, lang):
     return lines
 
 
+def trocr_available():
+    """The handwriting model needs PyTorch + transformers, which the online demo leaves out (memory limit)."""
+    import importlib.util
+    return all(importlib.util.find_spec(m) for m in ("torch", "transformers"))
+
+
 def run_trocr(gray, line):
     """Handwriting model on one line crop. Returns (text, confidence 0-100)."""
     import torch
@@ -379,7 +385,9 @@ def ocr_page(page, mode="Auto", lang="auto", use_claude=False, learner=None):
             lines = paddle
     if mode == "Auto" and lang == "eng" and lines and lines[0]["source"] == "PaddleOCR":
         weak = [ln for ln in lines if ln["conf"] < 100 * PADDLE_LINE_GOOD]
-        if weak:
+        if weak and not trocr_available():
+            steps.append(f"{len(weak)} unsure line(s) kept as PaddleOCR read them (handwriting model not installed here)")
+        elif weak:
             t = time.time()
             better = 0
             for ln in weak:

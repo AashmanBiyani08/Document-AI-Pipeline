@@ -6,6 +6,7 @@ Start it from the project folder:   streamlit run src/app.py     (opens http://l
 
 import csv
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -17,9 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ai  # noqa: E402
 import pipeline as P  # noqa: E402
 import summary as S  # noqa: E402
-from learning import Learner  # noqa: E402
+from learning import PUBLIC, Learner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "10" if PUBLIC else "0"))  # 0 = no limit
 SAMPLES = ROOT / "samples"
 TYPES = ["text", "table", "scanned", "mixed", "image", "blank"]
 TYPE_ICON = {"text": "📝", "table": "📊", "scanned": "🖨️", "mixed": "🧩", "blank": "⬜", "image": "🖼️"}
@@ -67,6 +69,11 @@ steps = [("1 Intake", True), ("2 Sort pages", True), ("3 Extract + OCR ladder", 
          ("+ Learning", True), ("+ Summary", True)]
 st.markdown(" → ".join(f"**{s}** ✅" if done else f"<span style='color:gray'>{s} (later)</span>"
                        for s, done in steps), unsafe_allow_html=True)
+if PUBLIC:
+    st.info(f"🌐 **Online demo.** Files you upload are read on a server (Streamlit Community Cloud, USA) and are "
+            f"**not kept** after processing. Please don't upload confidential or personal documents. "
+            f"Up to {MAX_PAGES} pages and 25 MB per file. The first scanned page can take up to a minute "
+            f"while the AI reader loads.")
 
 # ----------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -109,6 +116,8 @@ with st.sidebar:
                    f"(rules {so['rules_accuracy']:.0%} vs learned {so['learned_accuracy']:.0%} on {so['examples']} pages)")
     st.caption(f"**OCR router:** {'active' if ro.get('active') else 'still learning'} - "
                f"learned from {ro.get('examples', 0)} OCR pages")
+    if PUBLIC:
+        st.caption("Learning is read-only in the online demo: visitors' files and corrections are never saved.")
     if s["avg_seconds_ocr_page"]:
         st.caption(f"**Average time per OCR page so far:** {s['avg_seconds_ocr_page']:.1f} s")
     if learner.fixes:
@@ -129,18 +138,22 @@ if run:
     t0 = time.time()
     results = learner.cache_get(ckey)
     from_cache = results is not None
+    note = ""
     if not from_cache:
         doc = P.open_document(data, name)
+        pages = list(doc)[:MAX_PAGES] if MAX_PAGES else list(doc)
+        if len(pages) < len(doc):
+            note = f"Only the first {len(pages)} of {len(doc)} pages were processed (online demo limit)."
         bar = st.progress(0.0, text="Starting...")
         results = []
-        for i, page in enumerate(doc, 1):
-            bar.progress((i - 1) / len(doc), text=f"Page {i} of {len(doc)}: sorting, extracting, reading...")
+        for i, page in enumerate(pages, 1):
+            bar.progress((i - 1) / len(pages), text=f"Page {i} of {len(pages)}: sorting, extracting, reading...")
             results.append(P.process_page(page, i, mode, ocr_lang, use_claude, learner=learner))
         bar.empty()
         learner.cache_put(ckey, results)
         learner.log(name, results, settings)
     st.session_state["run_id"] = st.session_state.get("run_id", 0) + 1
-    store[run_key] = {"results": results, "cached": from_cache, "wall": time.time() - t0}
+    store[run_key] = {"results": results, "cached": from_cache, "wall": time.time() - t0, "note": note}
     st.session_state.pop("summary", None)
     st.session_state.pop("ai_summary", None)
 
@@ -155,6 +168,8 @@ results = entry["results"]
 run_id = st.session_state.get("run_id", 0)
 
 # ----------------------------------------------------------------- overview
+if entry.get("note"):
+    st.warning(entry["note"])
 if entry["cached"]:
     st.success(f"⚡ Loaded in {entry['wall']:.2f} s - this exact file was processed before with the same settings "
                f"(first run took {sum(r['seconds'] for r in results):.1f} s).")
@@ -258,10 +273,13 @@ for tab, r in zip(tabs, results):
                 st.dataframe(df, hide_index=True, width="stretch")
 
             with st.expander("✏️ Teach the system (correct this page)"):
+                if PUBLIC:
+                    st.caption("Switched off in the online demo, so one visitor can't change results for everyone "
+                               "else. It works in the version that runs on your own laptop.")
                 with st.form(f"teach_{run_id}_{r['page']}"):
                     new_type = st.selectbox("Correct page type", TYPES, index=TYPES.index(r["type"]))
                     new_text = st.text_area("Correct text (fix any wrong words)", r["final_text"], height=220)
-                    if st.form_submit_button("Save correction", type="primary"):
+                    if st.form_submit_button("Save correction", type="primary", disabled=PUBLIC):
                         for msg in learner.save_feedback(name, r, new_type, new_text):
                             st.success(msg)
                         st.caption("Run the pipeline again to see it applied.")

@@ -4,7 +4,7 @@ Short record of what was set up and why. Newest entries at the bottom.
 
 ## 2026-11-30 - Phase 0: project setup
 
-**Folder.** Renamed `Desktop/PIVOTPATH` to `Desktop/Pivot Path Project` so the plan (`Plan.docx`) and the code live together.
+**Folder.** Moved the project into one Desktop folder (now `Desktop/Document AI Pipeline`) so the plan (`Plan.docx`) and the code live together.
 Layout: `samples/` (test documents + answer key), `src/` (code), `notes/` (this log), `.venv/` (Python environment).
 
 **Machine.** macOS 26.6 on Apple Silicon (arm64). The default Python here is 3.14.

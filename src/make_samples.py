@@ -138,7 +138,7 @@ def save(doc, name):
     for page, text in PENDING_TRUTH:
         write_truth(Path(name).stem, page, text)
     PENDING_TRUTH.clear()
-    doc.set_metadata({"title": name, "author": "Pivot Path test set", "creator": "make_samples.py"})
+    doc.set_metadata({"title": name, "author": "Document AI Pipeline test set", "creator": "make_samples.py"})
     doc.save(OUT / name, garbage=4, deflate=True)
     print(f"  made {name}  ({len(doc)} page{'s' if len(doc) > 1 else ''})")
 

@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # ONLINE DEMO MODE (the hosted app; Streamlit Community Cloud runs apps from /mount/src/...):
 # nothing a visitor uploads is stored, and visitors cannot teach the system (one person can't change results for others)
 PUBLIC = os.environ.get("PUBLIC_DEMO") == "1" or str(ROOT).startswith("/mount/src")
-DATA = Path(tempfile.gettempdir()) / "pivotpath-data" if PUBLIC else ROOT / "data"
+DATA = Path(tempfile.gettempdir()) / "document-ai-pipeline-data" if PUBLIC else ROOT / "data"
 SAMPLES = ROOT / "samples"
 PUNCT = ".,;:!?()[]{}\"'“”‘’|"
 PRE_OCR = {"image": "scanned"}  # before OCR a photo and a scan look the same; the photo check happens after OCR

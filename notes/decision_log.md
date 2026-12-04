@@ -217,3 +217,24 @@ New check after OCR: a full-page picture where OCR finds < 15 words is a photo/g
 - Final text per page: one combined text, each line tagged with where it came from (PDF text / Tesseract / PaddleOCR / TrOCR / Claude).
 - Languages per page fixed for short-line documents (receipts) and Chinese.
 - ~1.3 GB of a deleted model's files remain in the shared Hugging Face cache (`~/.cache/huggingface`); harmless.
+
+## 2026-12-04 - Hosting: online demo on Streamlit Community Cloud
+
+**Why Streamlit Community Cloud** (free, deploys straight from this GitHub repo) and not Hugging Face Spaces:
+Hugging Face now requires a paid plan (PRO) to create Docker Spaces, which this app needs (Tesseract is a
+system program). Streamlit Community Cloud is free; limits (Feb 2024 figures from its docs): up to 2 CPU
+cores, 2.7 GB memory, 50 GB storage; Debian 11; apps sleep after 12 hours without traffic and anyone can wake them.
+
+**Online demo mode** (switched on automatically on Streamlit Cloud, or with `PUBLIC_DEMO=1`):
+- nothing a visitor uploads is stored: no cache, no history, no saved corrections; working files go to a temp folder;
+- teaching is switched off, so one visitor cannot change results for everyone else (and cannot plant bad word fixes);
+- at most 10 pages per file (`MAX_PAGES`) and 25 MB per upload (`.streamlit/config.toml`);
+- a notice asks visitors not to upload confidential documents and says files are processed in the USA.
+
+**Slimmer install for the host.** `requirements.txt` is now only what the app needs (8 packages, pinned);
+the old full Mac list is kept as `requirements-lock-mac.txt`, and the local-only extras (PyTorch + TrOCR,
+Camelot, pdfplumber, Claude SDK) moved to `requirements-extra.txt`. Leaving PyTorch out keeps the app under
+the 2.7 GB memory limit; the OCR ladder skips the TrOCR step when it is not installed (PaddleOCR still read
+7/7 handwritten answers in our tests). Bonus: without Camelot there is no OpenCV clash in the slim install.
+
+**Tested locally** in a fresh environment built only from `requirements.txt`, with online mode on.

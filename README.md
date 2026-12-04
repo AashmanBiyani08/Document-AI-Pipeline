@@ -49,13 +49,23 @@ They are off without one and nothing is sent anywhere. To turn them on, before s
 export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
+## Online demo (Streamlit Community Cloud)
+The app is hosted from this repository: Streamlit Community Cloud installs `requirements.txt` (Python packages)
+and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online it runs in **demo mode**:
+- uploaded files are processed and never stored; visitors cannot teach the system (no one changes results for others);
+- up to 10 pages and 25 MB per file;
+- the TrOCR handwriting model is left out (memory limit of the free host); PaddleOCR still reads handwriting;
+- it sleeps after 12 hours without visitors; anyone opening the link can wake it (takes a minute or two).
+
 ## Setting up on another computer (macOS)
 ```
 brew install python@3.11 tesseract tesseract-lang ghostscript
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-# Camelot pulls in a second OpenCV package that clashes with PaddleOCR's - keep only one:
+pip install -r requirements.txt                  # the app (same as the online demo)
+pip install -r requirements-extra.txt            # + handwriting model, table checks, Claude (optional)
+# Camelot (in the extras) pulls in a second OpenCV package that clashes with PaddleOCR's - keep only one:
 pip uninstall -y opencv-python opencv-python-headless
 pip install --force-reinstall --no-deps opencv-contrib-python==4.10.0.84
 python src/check_tools.py      # first run downloads the PaddleOCR and TrOCR models
 ```
+`requirements-lock-mac.txt` lists the exact version of every package on the original Mac.

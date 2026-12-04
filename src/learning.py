@@ -25,9 +25,11 @@ import difflib
 import hashlib
 import json
 import math
+import os
 import pickle
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -37,7 +39,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pipeline as P  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
+# ONLINE DEMO MODE (the hosted app; Streamlit Community Cloud runs apps from /mount/src/...):
+# nothing a visitor uploads is stored, and visitors cannot teach the system (one person can't change results for others)
+PUBLIC = os.environ.get("PUBLIC_DEMO") == "1" or str(ROOT).startswith("/mount/src")
+DATA = Path(tempfile.gettempdir()) / "pivotpath-data" if PUBLIC else ROOT / "data"
 SAMPLES = ROOT / "samples"
 PUNCT = ".,;:!?()[]{}\"'“”‘’|"
 PRE_OCR = {"image": "scanned"}  # before OCR a photo and a scan look the same; the photo check happens after OCR
@@ -69,6 +74,7 @@ class Learner:
     def __init__(self):
         DATA.mkdir(exist_ok=True)
         (DATA / "cache").mkdir(exist_ok=True)
+        self.readonly = PUBLIC   # online demo: read what was learned, never write
         self.exploring = False  # practice mode: always try Tesseract, so the router keeps learning
         self.fixes = json.loads((DATA / "word_fixes.json").read_text()) if (DATA / "word_fixes.json").exists() else {}
         self.sorter, self.sorter_info = None, {}
@@ -106,6 +112,8 @@ class Learner:
         return new
 
     def forget_fix(self, wrong):
+        if self.readonly:
+            return
         self.fixes.pop(wrong, None)
         (DATA / "word_fixes.json").write_text(json.dumps(self.fixes, ensure_ascii=False, indent=1))
 
@@ -174,6 +182,8 @@ class Learner:
 
     # ------------------------------------------------------------------ 4. OCR router
     def record_ocr(self, quality, tesseract_conf):
+        if self.readonly:
+            return
         _append_jsonl(DATA / "ocr_outcomes.jsonl", [{"quality": quality, "tesseract_conf": round(tesseract_conf, 1),
                                                       "time": time.strftime("%Y-%m-%d %H:%M:%S")}])
         self.train_router()
@@ -202,6 +212,8 @@ class Learner:
 
     # ------------------------------------------------------------------ 1. corrections
     def save_feedback(self, filename, result, correct_type, corrected_text):
+        if self.readonly:
+            return ["Teaching is switched off in the online demo, so one visitor can't change results for everyone else."]
         _append_jsonl(DATA / "feedback.jsonl", [{
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "file": filename, "page": result["page"],
             "signals": result["signals"], "predicted_type": result["type"], "correct_type": correct_type,
@@ -230,6 +242,8 @@ class Learner:
         return h.hexdigest()[:24]
 
     def cache_get(self, key):
+        if self.readonly:
+            return None
         path = DATA / "cache" / f"{key}.json"
         if not path.exists():
             return None
@@ -241,12 +255,16 @@ class Learner:
         return results
 
     def cache_put(self, key, results):
+        if self.readonly:
+            return
         (DATA / "cache" / f"{key}.json").write_text(json.dumps(P.to_json_ready(results), ensure_ascii=False))
         for r in results:
             if r.get("ocr") and r["ocr"].get("_cleaned_png"):
                 (DATA / "cache" / f"{key}_p{r['page']}.png").write_bytes(r["ocr"]["_cleaned_png"])
 
     def log(self, filename, results, settings):
+        if self.readonly:
+            return
         _append_jsonl(DATA / "history.jsonl", [{
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "file": filename, "page": r["page"], "type": r["type"],
             "route": r["route"], "confidence": r["ocr"]["confidence"] if r.get("ocr") else 100.0,

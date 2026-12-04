@@ -264,9 +264,11 @@ def run_paddle(gray, lang):
     from paddleocr import PaddleOCR
     rec = PADDLE_REC.get(lang, "PP-OCRv6_small_rec")
     if rec not in _MODELS:
+        # enable_mkldnn=False: on Intel/AMD Linux servers (e.g. the online demo) Paddle's oneDNN speed-up crashes
+        # with these models ("ConvertPirAttribute2RuntimeAttribute not support"); Apple chips never use it
         _MODELS[rec] = PaddleOCR(text_detection_model_name="PP-OCRv6_small_det", text_recognition_model_name=rec,
                                  use_doc_orientation_classify=False, use_doc_unwarping=False,
-                                 use_textline_orientation=False)
+                                 use_textline_orientation=False, enable_mkldnn=False)
     scale = min(1.0, PADDLE_MAX_SIDE / max(gray.shape))
     small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else gray
     res = _MODELS[rec].predict(cv2.cvtColor(small, cv2.COLOR_GRAY2BGR))[0]
@@ -378,11 +380,16 @@ def ocr_page(page, mode="Auto", lang="auto", use_claude=False, learner=None):
             learner.record_ocr(quality, page_conf(lines))
     if mode == "PaddleOCR" or (mode == "Auto" and page_conf(lines) < TESSERACT_GOOD_ENOUGH):
         t = time.time()
-        paddle = run_paddle(prep["gray"], lang)
+        try:
+            paddle = run_paddle(prep["gray"], lang)
+        except Exception as e:  # noqa: BLE001  an AI reader failing must never break the page
+            paddle = None
+            steps.append(f"PaddleOCR could not run here ({type(e).__name__}), kept Tesseract's reading")
         timings["PaddleOCR"] = time.time() - t
-        steps.append(f"PaddleOCR {page_conf(paddle):.0f}%")
-        if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines):
-            lines = paddle
+        if paddle is not None:
+            steps.append(f"PaddleOCR {page_conf(paddle):.0f}%")
+            if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines):
+                lines = paddle
     if mode == "Auto" and lang == "eng" and lines and lines[0]["source"] == "PaddleOCR":
         weak = [ln for ln in lines if ln["conf"] < 100 * PADDLE_LINE_GOOD]
         if weak and not trocr_available():
@@ -390,13 +397,16 @@ def ocr_page(page, mode="Auto", lang="auto", use_claude=False, learner=None):
         elif weak:
             t = time.time()
             better = 0
-            for ln in weak:
-                text, conf = run_trocr(prep["gray"], ln)
-                if text and conf > ln["conf"] + 5:
-                    ln.update(text=text, conf=conf, source="TrOCR (handwriting)")
-                    better += 1
+            try:
+                for ln in weak:
+                    text, conf = run_trocr(prep["gray"], ln)
+                    if text and conf > ln["conf"] + 5:
+                        ln.update(text=text, conf=conf, source="TrOCR (handwriting)")
+                        better += 1
+                steps.append(f"TrOCR re-read {len(weak)} weak line(s), improved {better}")
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"handwriting model could not run here ({type(e).__name__}), kept PaddleOCR's reading")
             timings["TrOCR"] = time.time() - t
-            steps.append(f"TrOCR re-read {len(weak)} weak line(s), improved {better}")
 
     lines = sort_lines(lines)
     conf = page_conf(lines)

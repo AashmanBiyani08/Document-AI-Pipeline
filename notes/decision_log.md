@@ -238,3 +238,17 @@ the 2.7 GB memory limit; the OCR ladder skips the TrOCR step when it is not inst
 7/7 handwritten answers in our tests). Bonus: without Camelot there is no OpenCV clash in the slim install.
 
 **Tested locally** in a fresh environment built only from `requirements.txt`, with online mode on.
+
+## 2026-12-04 - Online demo is live: https://document-ai-pipeline.streamlit.app
+
+Deployed on Streamlit Community Cloud from `main` (`src/app.py`, Python 3.11); every push to GitHub updates it.
+The host turned out to run Debian 13 with Tesseract 5.5 (not the older Debian 11 its docs mention).
+
+**Bug found only online, and fixed:** PaddleOCR crashed on the host's Intel/AMD processor
+(`NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support`, in Paddle's oneDNN speed-up path,
+which Apple chips never use). Fix: create PaddleOCR with `enable_mkldnn=False`. Also, an AI reader failing
+can no longer break a page: the ladder keeps the previous reading and says so in the route.
+
+**Tested from outside, as a visitor** (scripted browser against the live link), all passed:
+receipt photo 3.4 s · handwritten form 21.6 s (first AI-reader page, models loading; PaddleOCR 98%) ·
+Hindi 4.5 s · uploaded 12-page PDF 7.9 s with the 10-page limit applied · teaching switched off · notice shown.

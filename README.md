@@ -4,6 +4,8 @@ Takes PDFs and images, sorts every page (text / table / scanned / mixed / image 
 tables with the right tool, reads scans and photos with an OCR "ladder", works out the language, learns from
 corrections, and can summarise the document. Translation and layout rebuilding come next (Phase 3).
 
+**Try it online, nothing to install:** https://document-ai-pipeline.streamlit.app (demo mode: uploaded files are not stored; up to 10 pages per file; please use test documents only)
+
 Project plan (goals, timeline, targets): `Plan.docx` · Every decision, with the numbers behind it: `notes/decision_log.md`
 
 ## How it works (one page)
@@ -50,7 +52,7 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
 ## Online demo (Streamlit Community Cloud)
-The app is hosted from this repository: Streamlit Community Cloud installs `requirements.txt` (Python packages)
+Live at **https://document-ai-pipeline.streamlit.app**. The app is hosted from this repository: Streamlit Community Cloud installs `requirements.txt` (Python packages)
 and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online it runs in **demo mode**:
 - uploaded files are processed and never stored; visitors cannot teach the system (no one changes results for others);
 - up to 10 pages and 25 MB per file;

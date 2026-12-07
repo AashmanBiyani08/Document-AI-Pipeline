@@ -3,3 +3,9 @@ maxUploadSize = 25
 
 [browser]
 gatherUsageStats = false
+
+[theme]
+primaryColor = "#2563EB"   # calm blue for buttons and highlights
+
+[client]
+toolbarMode = "minimal"    # no developer menu in demos

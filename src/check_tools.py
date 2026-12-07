@@ -9,6 +9,7 @@ Pictures made along the way (cleaned-up scans etc.) are saved in output/check_to
 Run it from the project folder:   python src/check_tools.py
 Run just some checks:             python src/check_tools.py tesseract camelot
 The first run of PaddleOCR / TrOCR downloads their models (a few minutes, once only).
+The two local AI checks need Ollama + its models (see README, section Local AI).
 """
 
 import difflib
@@ -218,10 +219,40 @@ def check_pdfplumber_table():
     return len(rows) == 10 and len(rows[0]) == 5, f"{len(rows)} rows x {len(rows[0])} cols (expected 10 x 5)"
 
 
+@check("Ollama + TranslateGemma: Hindi and Tamil into English, numbers unchanged", "ollama")
+def check_translate():
+    import local_ai
+    import translate as T
+    from make_samples import TAMIL
+    ready, msg = local_ai.status()
+    if not ready:
+        return False, msg
+    tr = T.Translator(use_saved=False)  # always ask the model; never reuse a saved answer
+    hindi = "कुल बिक्री ₹1,25,000 रही, जो पिछले साल से 12% अधिक है।"  # total sales ₹1,25,000, up 12% on last year
+    en_hi, flag_hi = tr.ai_translate(hindi, "hi", "en")
+    en_ta, flag_ta = tr.ai_translate(TAMIL[0], "ta", "en")  # agriculture in Tamil Nadu
+    ok = flag_hi is None and flag_ta is None and "sales" in en_hi.lower() and "agricultur" in en_ta.lower()
+    return ok, f"Hindi -> {en_hi!r} | Tamil -> {en_ta!r}"
+
+
+@check("Ollama + Qwen3-VL: reads a clean scan (sample_07), then summarises it", "ollama")
+def check_assistant():
+    import local_ai
+    ready, msg = local_ai.status(local_ai.ASSISTANT_MODEL)
+    if not ready:
+        return False, msg
+    text = local_ai.read_page(open(page_png("sample_07.pdf", dpi=150), "rb").read()) or ""
+    score = similarity(text, TRUTH_07)
+    summary, error = local_ai.summarize("=== Page 1 ===\n" + text)
+    date_ok = re.search(r"14(th)?\s+dec|dec\w*\s+14", (summary or "").lower())  # the meeting date, any spelling
+    ok = score > 90 and bool(summary) and bool(date_ok)
+    return ok, f"text match {score:.1f}% (target 90%+) | summary: {(summary or error or '')[:90]!r}"
+
+
 CHECKS = [check_opencv, check_tesseract_eng, check_tesseract_cleanup, check_tesseract_hin,
           check_tesseract_osd_clean, check_tesseract_osd,
           check_paddleocr, check_trocr, check_camelot_lattice, check_camelot_stream,
-          check_pdfplumber_table]
+          check_pdfplumber_table, check_translate, check_assistant]
 
 
 def main():

@@ -469,7 +469,7 @@ def s14():
     PENDING_TRUTH[-1] = (1, "सूचना\n" + "\n".join(HINDI * 2))
     save(doc, "sample_14.pdf")
     label("sample_14.pdf", 1, "scanned", "hi",
-          "Scanned Hindi notice (tilted, noisy). Tests Devanagari OCR (Tesseract 'hin', PaddleOCR, EasyOCR).")
+          "Scanned Hindi notice (tilted, noisy). Tests Devanagari OCR (Tesseract 'hin', PaddleOCR).")
 
 
 def stamp_png(text="华瑞贸易有限公司", sub="财务专用章"):

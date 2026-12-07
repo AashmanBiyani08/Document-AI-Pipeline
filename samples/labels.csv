@@ -21,7 +21,7 @@ sample_11.pdf,4,image,en,"Mixed file, page 4: full-page photo with a caption bak
 sample_11.pdf,5,blank,none,"Mixed file, page 5: blank page - should be skipped."
 sample_12.pdf,1,text,hi,Hindi (Devanagari) digital text. Text layer EXISTS but conjuncts/matras extract garbled (common in real Indic PDFs). Needs a text-quality check + OCR fallback.
 sample_13.pdf,1,table,hi+en,"Hindi + English in the same paragraphs and in table cells, plus a bordered table. Language must be detected per block, not per page. Hindi parts extract partly garbled."
-sample_14.pdf,1,scanned,hi,"Scanned Hindi notice (tilted, noisy). Tests Devanagari OCR (Tesseract 'hin', PaddleOCR, EasyOCR)."
+sample_14.pdf,1,scanned,hi,"Scanned Hindi notice (tilted, noisy). Tests Devanagari OCR (Tesseract 'hin', PaddleOCR)."
 sample_15.pdf,1,table,zh+en,Chinese supplier invoice (Simplified Chinese with some English) + bordered table + red company stamp image overlapping the signature area. Stamp text is inside an image.
 sample_16.pdf,1,table,fr+es+de,"Same product in French, Spanish and German sections + small table. Accented letters (é ñ ß ü). Language detection must split by section."
 sample_17.pdf,1,text,ta,Tamil digital text. Text layer EXISTS but extracts garbled (same issue as sample_12). Needs a text-quality check + OCR fallback.

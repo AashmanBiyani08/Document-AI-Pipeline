@@ -6,7 +6,7 @@ It does NOT understand the text like an AI would; it uses simple, explainable cl
   * key facts      - dates, totals and amounts found with patterns
   * personal data  - Aadhaar / PAN / phone / IFSC / email patterns (reported, never shown)
   * key sentences  - the sentences that use the document's most frequent words
-For a real written summary, use the optional Claude summary (ai.py).
+For a real written summary, use the optional AI summary (local_ai.py: free, on this computer).
 """
 
 import re
@@ -122,5 +122,5 @@ def summarize(results, filename):
 
 
 def for_ai(results):
-    """The document text, page by page, in the form the Claude summary expects."""
+    """The document text, page by page, in the form the AI summary (local_ai.summarize) expects."""
     return "\n\n".join(f"=== Page {r['page']} ===\n{r['final_text']}" for r in results)

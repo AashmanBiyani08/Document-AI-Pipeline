@@ -15,9 +15,10 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ai  # noqa: E402
+import local_ai as LAI  # noqa: E402
 import pipeline as P  # noqa: E402
 import summary as S  # noqa: E402
+import translate as T  # noqa: E402
 from learning import PUBLIC, Learner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,12 +31,17 @@ LANG_NAME = {"en": "English", "hi": "Hindi", "ta": "Tamil", "zh": "Chinese", "fr
 MODES = {"Auto": "Auto ladder (recommended)", "Tesseract": "Tesseract only (fastest)",
          "PaddleOCR": "PaddleOCR only (AI)"}
 
-st.set_page_config(page_title="Document AI - demo", page_icon="📄", layout="wide")
+st.set_page_config(page_title="Document AI Pipeline", page_icon="📄", layout="wide")
 
 
 @st.cache_resource
 def get_learner():
     return Learner()
+
+
+@st.cache_resource
+def get_translator():
+    return T.Translator()
 
 
 @st.cache_data
@@ -60,15 +66,21 @@ def lang_label(codes):
 
 learner = get_learner()
 key, notes, page_counts = answer_key()
-ai_ok = ai.available()
+# The local AI model for summaries and re-reading hard pages (Qwen3-VL through Ollama, see local_ai.py)
+if PUBLIC:
+    ai_ok, ai_msg = False, "Local AI is switched off in this online demo (it needs a few GB of memory)."
+else:
+    ai_ok, ai_msg = LAI.status(LAI.ASSISTANT_MODEL)
 
 # ----------------------------------------------------------------- header + the chain
-st.title("📄 Document AI pipeline - live demo")
+st.title("📄 Document AI Pipeline")
+st.caption("Sorts every page, reads text, tables, scans and handwriting, checks its own work, summarises and "
+           "translates. Free, and the AI runs on your own computer.")
 steps = [("1 Intake", True), ("2 Sort pages", True), ("3 Extract + OCR ladder", True), ("4 Confidence", True),
-         ("5 Language", True), ("6 Translate", False), ("7 Rebuild layout", False), ("8 Output", True),
+         ("5 Language", True), ("6 Translate", "local AI"), ("7 Rebuild layout", False), ("8 Output", True),
          ("+ Learning", True), ("+ Summary", True)]
-st.markdown(" → ".join(f"**{s}** ✅" if done else f"<span style='color:gray'>{s} (later)</span>"
-                       for s, done in steps), unsafe_allow_html=True)
+st.markdown(" → ".join(f":green-badge[{s}]" if done is True else f":blue-badge[{s} · {done}]" if done
+                       else f":gray-badge[{s} · later]" for s, done in steps))
 if PUBLIC:
     st.info(f"🌐 **Online demo.** Files you upload are read on a server (Streamlit Community Cloud, USA) and are "
             f"**not kept** after processing. Please don't upload confidential or personal documents. "
@@ -77,19 +89,20 @@ if PUBLIC:
 
 # ----------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.header("1. Pick a document")
-    source = st.radio("Source", ["Test samples", "Upload my own"], horizontal=True, label_visibility="collapsed")
-    if source == "Test samples":
-        files = sorted(p.name for p in SAMPLES.glob("sample_*"))
-        name = st.selectbox("Sample", files, format_func=lambda f: f"{f}  ({page_counts.get(f, 1)} p)")
-        st.caption(notes.get(name, ""))
-        data = (SAMPLES / name).read_bytes()
-    else:
-        up = st.file_uploader("PDF or image", type=["pdf", "png", "jpg", "jpeg", "tif", "tiff"])
-        if not up:
-            st.info("Upload a PDF, a scan or a phone photo of a document.")
-            st.stop()
+    st.header("1. Your document")
+    up = st.file_uploader("Upload a PDF, a scan or a phone photo", type=["pdf", "png", "jpg", "jpeg", "tif", "tiff"])
+    files = sorted(p.name for p in SAMPLES.glob("sample_*"))
+    with st.expander("No file at hand? Try a test sample"):
+        pick = st.selectbox("Test sample", ["-"] + files, label_visibility="collapsed",
+                            format_func=lambda f: "Choose a sample..." if f == "-" else f"{f}  ({page_counts.get(f, 1)} p)")
+        if pick != "-":
+            st.caption(notes.get(pick, "") + (" (Remove your upload above to use this sample.)" if up else ""))
+    if up:
         name, data = up.name, up.getvalue()
+    elif pick != "-":
+        name, data = pick, (SAMPLES / pick).read_bytes()
+    else:
+        name, data = None, b""
 
     st.header("2. Settings")
     mode = st.radio("OCR for scanned pages", list(MODES), format_func=MODES.get,
@@ -97,13 +110,14 @@ with st.sidebar:
                          "go to the TrOCR handwriting model. The router learns which pages to send straight to PaddleOCR.")
     ocr_lang = st.selectbox("OCR language", ["auto", "eng", "hin", "tam", "chi_sim"],
                             format_func=lambda c: {"auto": "Auto-detect", **P.LANG_NAMES}.get(c, c))
-    use_claude = st.checkbox("Ask Claude AI to read pages that are still unsure", value=False, disabled=not ai_ok,
-                             help="Optional and paid: sends the page picture to Anthropic's API.")
+    ai_reread = st.checkbox("Let the local AI re-read pages that are still unsure", value=ai_ok, disabled=not ai_ok,
+                            help="Free, on this computer: the Qwen3-VL model reads the page picture when the OCR "
+                                 "readers are below 75% sure. It takes longer, so it is used only for those pages.")
     if not ai_ok:
-        st.caption("Claude features are off: no API key on this computer (optional - see README).")
-    run = st.button("▶ Run pipeline", type="primary", width="stretch")
+        st.caption(ai_msg)
+    run = st.button("▶ Run pipeline", type="primary", width="stretch", disabled=not name)
 
-    st.header("🧠 What it has learned")
+    st.header("3. What it has learned")
     s = learner.stats()
     c = st.columns(2)
     c[0].metric("Corrections", s["corrections"])
@@ -129,11 +143,29 @@ with st.sidebar:
                     learner.forget_fix(wrong)
                     st.rerun()
 
+# ----------------------------------------------------------------- nothing picked yet: a short welcome
+if not name:
+    st.markdown("#### 👈 Start by uploading a document in the sidebar")
+    st.caption("A PDF, a scan or a phone photo. No file at hand? Open “Try a test sample” there.")
+    w = st.columns(3)
+    w[0].markdown("**🗂️ Sort and read**  \nEvery page is sorted (text, table, scan, photo, blank) and read with the "
+                  "right tool: exact text from digital PDFs, an OCR ladder for scans, photos and handwriting.")
+    w[1].markdown("**✅ Check**  \nEvery result has a confidence score. Unsure pages are flagged for a person, and "
+                  "the corrections people make are learned for next time.")
+    w[2].markdown("**🌐 Summarise and translate**  \nA quick summary, an AI summary and translation into 7 languages, "
+                  "with every number checked. The AI runs on your own computer.")
+    st.stop()
+
+
+def run_from_main():
+    st.session_state["run_now"] = True
+
+
 # ----------------------------------------------------------------- run (with cache)
-settings = {"mode": mode, "lang": ocr_lang, "claude": use_claude}
+settings = {"mode": mode, "lang": ocr_lang, "ai_reread": ai_reread}
 store = st.session_state.setdefault("runs", {})
-run_key = f"{name}|{len(data)}|{mode}|{ocr_lang}|{use_claude}"
-if run:
+run_key = f"{name}|{len(data)}|{mode}|{ocr_lang}|{ai_reread}"
+if run or st.session_state.pop("run_now", False):
     ckey = learner.cache_key(data, settings)
     t0 = time.time()
     results = learner.cache_get(ckey)
@@ -148,7 +180,7 @@ if run:
         results = []
         for i, page in enumerate(pages, 1):
             bar.progress((i - 1) / len(pages), text=f"Page {i} of {len(pages)}: sorting, extracting, reading...")
-            results.append(P.process_page(page, i, mode, ocr_lang, use_claude, learner=learner))
+            results.append(P.process_page(page, i, mode, ocr_lang, ai_reread, learner=learner))
         bar.empty()
         learner.cache_put(ckey, results)
         learner.log(name, results, settings)
@@ -162,7 +194,11 @@ st.subheader(name)
 if not entry:
     cols = st.columns([1, 2])
     cols[0].image(render(data, name, 1), caption="Page 1 preview", width="stretch")
-    cols[1].info("Press **▶ Run pipeline** in the sidebar to process this document.")
+    with cols[1]:
+        n_pages = len(P.open_document(data, name))
+        st.markdown(f"**{n_pages} page{'s' if n_pages != 1 else ''}**, ready to process. The settings are in the "
+                    "sidebar; the defaults suit most documents.")
+        st.button("▶ Run pipeline", type="primary", on_click=run_from_main, key="run_main")
     st.stop()
 results = entry["results"]
 run_id = st.session_state.get("run_id", 0)
@@ -185,26 +221,32 @@ for r in results:
         "OCR": (r["ocr"]["steps"][-1] if r["ocr"] and r["ocr"]["steps"] else ""),
         "Flags": "⚠️ " + "; ".join(r["flags"]) if r["flags"] else "", "Time (s)": r["seconds"],
     })
-m = st.columns(4)
+m = st.columns(5, border=True)
 m[0].metric("Pages", len(results))
 if is_sample:
-    m[1].metric("Sorted correctly", f"{sum(x['Correct'] == '✅' for x in rows)}/{len(results)}")
-m[2].metric("Need review", sum(bool(r["flags"]) and r["type"] != "blank" for r in results))
-m[3].metric("Processing time", f"{sum(r['seconds'] for r in results):.1f} s")
+    m[1].metric("Sorted correctly", f"{sum(x['Correct'] == '✅' for x in rows)}/{len(results)}",
+                help="Checked against the sample's answer key")
+else:
+    m[1].metric("Tables found", sum(len(r["tables"]) for r in results))
+m[2].metric("Languages", lang_label(sorted({c for r in results for c in r["languages"]})))
+m[3].metric("Need review", sum(bool(r["flags"]) and r["type"] != "blank" for r in results))
+m[4].metric("Processing time", f"{sum(r['seconds'] for r in results):.1f} s")
 st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 st.download_button("⬇ Download results (JSON)", json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=2),
                    file_name=Path(name).stem + "_results.json", mime="application/json")
 
 # ----------------------------------------------------------------- optional summary
 st.divider()
-st.subheader("📝 Summary (optional)")
+st.subheader("📝 Summary")
 b = st.columns([1, 1, 2])
-if b[0].button("Quick summary (free, on this computer)", width="stretch"):
+if b[0].button("⚡ Quick summary", width="stretch",
+               help="Instant and free: picks out the document type, key facts and key sentences."):
     st.session_state["summary"] = S.summarize(results, name)
-if b[1].button("AI summary (Claude, paid)", width="stretch", disabled=not ai_ok,
-               help=None if ai_ok else "Needs an Anthropic API key - see README"):
-    with st.spinner("Asking Claude..."):
-        st.session_state["ai_summary"] = ai.summarize(S.for_ai(results))
+if b[1].button("✨ AI summary", width="stretch", disabled=not ai_ok,
+               help="A written summary by the local AI (Qwen3-VL), free and on this computer. "
+                    "Takes up to a minute." if ai_ok else ai_msg):
+    with st.spinner("The local AI is reading the document..."):
+        st.session_state["ai_summary"] = LAI.summarize(S.for_ai(results))
 if st.session_state.get("summary"):
     sm = st.session_state["summary"]
     st.markdown(f"**Looks like:** {sm['doc_type']}" + (f" - *{sm['title']}*" if sm["title"] else ""))
@@ -221,11 +263,59 @@ if st.session_state.get("ai_summary"):
     if err:
         st.error(f"AI summary failed: {err}")
     else:
-        st.markdown("**Claude's summary:**\n\n" + text)
+        st.markdown("**AI summary** (local AI, on this computer):\n\n" + text)
+
+# ----------------------------------------------------------------- optional translation (local AI)
+st.divider()
+st.subheader("🌐 Translation (free, on this computer)")
+if PUBLIC:
+    tr_ok = False
+    st.info("Translation uses a local AI model (TranslateGemma, through Ollama) that runs on your own computer, so "
+            "it is switched off in this online demo. The README explains the one-time setup on a laptop.")
+else:
+    tr_ok, tr_msg = LAI.status()
+    (st.caption if tr_ok else st.warning)(tr_msg)
+tc = st.columns([1, 1, 2])
+target = tc[0].selectbox("Translate into", T.TARGETS, format_func=T.name, disabled=not tr_ok)
+translate_now = tc[1].button("🌐 Translate", type="primary", width="stretch", disabled=not tr_ok)
+tc[2].caption("Text already in that language, and numbers or codes, are kept as they are. Every number is "
+              "checked after translation. The first page takes a few seconds longer while the model loads.")
+done_tr = st.session_state.setdefault("translations", {})
+tkey = f"{run_key}|{target}"
+if translate_now:
+    translator = get_translator()
+    bar = st.progress(0.0, text="Translating...")
+    out = {}
+    for i, r in enumerate(results):
+        def step(fraction, i=i):
+            bar.progress(min(1.0, (i + fraction) / len(results)), text=f"Translating page {i + 1} of {len(results)}...")
+        step(0.0)
+        out[r["page"]] = translator.translate_page(r, target, progress=step)
+    bar.empty()
+    done_tr[tkey] = out
+tr_pages = done_tr.get(tkey)
+if tr_pages:
+    n = T.counts(tr_pages.values())
+    st.success(f"Translated into {T.name(target)} in {sum(t['seconds'] for t in tr_pages.values()):.1f} s: "
+               f"{n['AI']} part(s) by AI, {n['reused']} reused from earlier, {n['kept']} kept as they were "
+               f"(already {T.name(target)}, or only numbers and codes).")
+    flagged = [f"Page {p}: {f}" for p, t in tr_pages.items() for f in t["flags"]]
+    if flagged:
+        st.warning("Check by hand:\n" + "\n".join(f"- {f}" for f in flagged))
+    stem = Path(name).stem
+    dl = st.columns([1, 1, 2])
+    dl[0].download_button("⬇ Translation (TXT)",
+                          "\n\n".join(f"=== Page {p} ===\n{t['text']}" for p, t in tr_pages.items()),
+                          file_name=f"{stem}_{target}.txt", mime="text/plain")
+    with_tr = [dict(r, translation=tr_pages.get(r["page"])) for r in results]
+    dl[1].download_button("⬇ Full results (JSON)",
+                          json.dumps(P.to_json_ready(with_tr), ensure_ascii=False, indent=2),
+                          file_name=f"{stem}_results_{target}.json", mime="application/json",
+                          help="Everything the pipeline found, with the translation added to each page.")
 
 # ----------------------------------------------------------------- page by page
 st.divider()
-st.subheader("Page by page")
+st.subheader("📄 Page by page")
 tabs = st.tabs([f"{TYPE_ICON.get(r['type'], '')} Page {r['page']}" for r in results])
 for tab, r in zip(tabs, results):
     with tab:
@@ -264,6 +354,21 @@ for tab, r in zip(tabs, results):
                                  hide_index=True, width="stretch")
             else:
                 st.caption("No text on this page.")
+
+            tr_page = tr_pages.get(r["page"]) if tr_pages else None
+            if tr_page:
+                st.markdown(f"#### 🌐 Translation into {T.name(tr_page['to'])}")
+                if tr_page["text"].strip():
+                    st.code(tr_page["text"], language=None, wrap_lines=True,
+                            height=min(420, 60 + 22 * max(1, len(tr_page["parts"]))))
+                else:
+                    st.caption("Nothing to translate on this page.")
+                for fl in tr_page["flags"]:
+                    st.warning(fl)
+                with st.expander("Side by side: each part, original → translation"):
+                    st.dataframe(pd.DataFrame([{"Original": p_["text"], T.name(tr_page["to"]): p_["translation"],
+                                                "How": p_["how"] + (" ⚠️" if p_.get("flag") else "")}
+                                               for p_ in tr_page["parts"]]), hide_index=True, width="stretch")
 
             for i, t in enumerate(r["tables"], 1):
                 st.markdown(f"#### 📊 Table {i}")

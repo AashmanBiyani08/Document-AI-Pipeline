@@ -8,7 +8,7 @@ pipeline.py - the document pipeline, version 1.
                    a. Tesseract      (fast, ~1-2 s)           - most pages stop here
                    b. PaddleOCR      (AI, ~3-7 s)             - only if Tesseract is unsure
                    c. TrOCR          (handwriting AI, per line) - only lines PaddleOCR is still unsure about
-                   d. Claude vision  (optional, paid)          - only if switched on and still unsure
+                   d. local AI       (Qwen3-VL, free, on this computer) - only if switched on and still unsure
                    e. flag for a person
   4. CONFIDENCE every result carries a score; unsure pages are flagged
   5. LANGUAGE   language of every text block
@@ -34,6 +34,7 @@ VERSION = "1.1"  # bump when results change, so cached results from older code a
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract
 PADDLE_LINE_GOOD = 0.80        # PaddleOCR line score below this -> try the handwriting model
 REVIEW_BELOW = 75              # final page confidence below this -> flag for a person
+AI_READ_CONF = 80              # a page read by the local AI (which gives no score of its own) - flagged separately
 PADDLE_MAX_SIDE = 1800         # PaddleOCR reads a smaller picture: ~5x faster, same accuracy in tests
 
 # ------------------------------------------------------------------ 1. INTAKE
@@ -356,8 +357,9 @@ def lines_text(lines):
     return "\n".join("  ".join(ln["text"] for ln in row) for row in rows_of(lines))
 
 
-def ocr_page(page, mode="Auto", lang="auto", use_claude=False, learner=None):
-    """The OCR ladder. mode: 'Auto' (ladder), 'Tesseract', 'PaddleOCR'."""
+def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
+    """The OCR ladder. mode: 'Auto' (ladder), 'Tesseract', 'PaddleOCR'. ai_reread: let the local AI re-read
+    the page if the ladder is still unsure."""
     timings, steps = {}, []
     t = time.time()
     prep = prepare(page)
@@ -410,21 +412,24 @@ def ocr_page(page, mode="Auto", lang="auto", use_claude=False, learner=None):
 
     lines = sort_lines(lines)
     conf = page_conf(lines)
-    if use_claude and conf < REVIEW_BELOW:
-        import ai
-        if ai.available():
+    ai_read = False
+    if ai_reread and conf < REVIEW_BELOW:
+        import local_ai
+        if local_ai.status(local_ai.ASSISTANT_MODEL)[0]:
             t = time.time()
-            ai_text = ai.read_page(png_bytes(prep["gray"]))
-            timings["Claude"] = time.time() - t
+            ai_text = local_ai.read_page(png_bytes(prep["gray"]))
+            timings["Local AI"] = time.time() - t
             if ai_text:
-                lines = [{"text": ln, "conf": 90.0, "source": "Claude (AI)", "box": [0, 0, 0, 0], "row": i}
-                         for i, ln in enumerate(x for x in ai_text.splitlines() if x.strip())]
-                conf = 90.0
-                steps.append("Claude vision re-read the page")
+                # The AI gives no confidence score of its own: AI_READ_CONF marks "read by AI", and the page
+                # gets its own "check by hand" note (process_page)
+                lines = [{"text": ln, "conf": AI_READ_CONF, "source": "Local AI (Qwen3-VL)", "box": [0, 0, 0, 0],
+                          "row": i} for i, ln in enumerate(x for x in ai_text.splitlines() if x.strip())]
+                conf, ai_read = AI_READ_CONF, True
+                steps.append("the local AI (Qwen3-VL) re-read the page")
             else:
-                steps.append("Claude could not help (kept the ladder's result)")
+                steps.append("the local AI could not help (kept the ladder's result)")
 
-    return {"mode": mode, "ocr_language": LANG_NAMES.get(lang, lang), "lines": lines,
+    return {"mode": mode, "ocr_language": LANG_NAMES.get(lang, lang), "lines": lines, "ai_read": ai_read,
             "text": lines_text(lines), "confidence": round(conf, 1),
             "words": sum(len(ln["text"].split()) for ln in lines), "steps": steps, "quality": quality,
             "tilt_fixed_deg": round(prep["tilt"], 2), "turned_deg": prep["turn"],
@@ -497,7 +502,7 @@ def final_segments(result):
 
 # ------------------------------------------------------------------ the whole chain for one page
 
-def process_page(page, number, mode="Auto", ocr_lang="auto", use_claude=False, learner=None):
+def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, learner=None):
     """Run the whole chain on one page. learner (learning.Learner) adds everything learned so far."""
     t0 = time.time()
     signals, tables = measure(page)
@@ -520,7 +525,7 @@ def process_page(page, number, mode="Auto", ocr_lang="auto", use_claude=False, l
                 text = page.get_text()
                 ocr_lang = "tam" if sum(script_of(c) == "Tamil" for c in text) > \
                     sum(script_of(c) == "Devanagari" for c in text) else "hin"
-        result["ocr"] = ocr_page(page, mode, ocr_lang, use_claude, learner)
+        result["ocr"] = ocr_page(page, mode, ocr_lang, ai_reread, learner)
         result["route"].append("OpenCV clean-up → " + " → ".join(result["ocr"]["steps"]))
         if learner:
             fixed = 0
@@ -537,6 +542,9 @@ def process_page(page, number, mode="Auto", ocr_lang="auto", use_claude=False, l
                                 "-> a photo/graphic, not a scanned document")
         if result["ocr"]["confidence"] < REVIEW_BELOW:
             result["flags"].append(f"low OCR confidence ({result['ocr']['confidence']:.0f}%) - check by hand")
+        if result["ocr"].get("ai_read"):
+            result["flags"].append("the OCR readers were unsure, so the local AI read this page; it gives no "
+                                   "confidence score - check important values by hand")
 
     if page_type == "blank":
         result["flags"].append("blank page - skipped")

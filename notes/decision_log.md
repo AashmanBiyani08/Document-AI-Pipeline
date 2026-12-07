@@ -252,3 +252,81 @@ can no longer break a page: the ladder keeps the previous reading and says so in
 **Tested from outside, as a visitor** (scripted browser against the live link), all passed:
 receipt photo 3.4 s · handwritten form 21.6 s (first AI-reader page, models loading; PaddleOCR 98%) ·
 Hindi 4.5 s · uploaded 12-page PDF 7.9 s with the 10-page limit applied · teaching switched off · notice shown.
+
+## 2026-12-07 - Step 6: translation with a free local AI (`src/translate.py`, `src/local_ai.py`)
+
+**Why a local model, not a cloud service.** Documents hold personal data (Aadhaar, PAN, bank details), and a cloud
+API costs money per page and needs a key. A model running on this computer is free, private and works offline.
+**Ollama** (free, open source; installed with Homebrew) runs the model; the app starts it when it is needed.
+
+**Model: TranslateGemma 4B** (Google, built for translation), the Q4_K_M file from
+`mradermacher/translategemma-4b-it-GGUF` (2.49 GB), checked by its SHA-256 fingerprint after download.
+- **Packaging problem:** the ready-made `translategemma:4b` from Ollama's own library does not load in Ollama
+  0.40.21 (its packaging includes a picture-reading part; error: `gemma3.attention.layer_norm_rms_epsilon`
+  missing). It was removed. `python src/local_ai.py --setup translation` instead downloads the plain model file
+  and adds it to Ollama with the correct chat template, then checks that it loads.
+
+**How a page is translated:** cut into parts (a PDF paragraph or a scanned line; lines of one paragraph are
+joined) -> parts already in the target language, or with no words (numbers, dates, codes), are kept as they
+are -> parts translated before are reused (`data/translations.jsonl`) -> the rest go to the model, 4 at a time
+(`OLLAMA_NUM_PARALLEL=4`, measured ~20% faster than one at a time) -> **every number in the original must still
+be in the translation**; if one is missing it tries once more, then flags the part for a person. A cut-off or
+empty answer keeps the original and says why.
+
+**Measured** on 9 sample pages (6 into English: two Hindi pages (typed and scanned), Hindi + English,
+Chinese + English, French/Spanish/German, Tamil; 3 English pages into Hindi):
+165.6 s the first time (~18 s a page), 4.0 s the second time (reused). The number check caught one real mistake
+(a year, 2015, dropped from a Hindi translation) and raised one false alarm (Chinese 320万 -> "3.2 million": the
+same number, written differently).
+
+**Limits:** a line mixing two languages is treated as its main language; names are sometimes transliterated
+wrongly; ~18 s a page; the translated text is not yet put back into the page layout (step 7, due 26 Dec).
+**Online demo:** translation is switched off there (the model needs 3-4 GB of memory; the host has 2.7 GB).
+
+## 2026-12-07 - Claude replaced by a free local model: Qwen3-VL 4B
+
+**Why.** Claude did two optional jobs - the AI summary, and reading pages the OCR ladder was still unsure about -
+but it needed a paid API key and sent the document to a cloud service. With Ollama already on the computer for
+translation, one local model that can also read pictures does both jobs, free and private. Removed: `src/ai.py`,
+the `anthropic` package and the API key. `src/local_ai.py` now looks after both local models.
+
+**Model: Qwen3-VL 4B Instruct** (Qwen team, Apache 2.0), the Q4_K_M file plus its picture reader (mmproj Q8_0),
+2.95 GB from `Qwen/Qwen3-VL-4B-Instruct-GGUF`, fingerprint-checked. Setup: `python src/local_ai.py --setup assistant`.
+
+**Reading pages - tested on the 9 pages with answer keys** (the same test as the OCR benchmark):
+
+| Page | OCR ladder (Auto): letters / words | Qwen3-VL: letters / words | Qwen3-VL time |
+|---|---|---|---|
+| sample_07 clean scan | 100.0 / 100.0 | 100.0 / 100.0 | 52 s |
+| sample_08 noisy, tilted invoice | 97.1 / 94.0 | 100.0 / 100.0 | 60 s |
+| sample_09 p1 poor sideways scan | 91.2 / 78.3 | 99.2 / 99.1 | 46 s |
+| sample_09 p2 poor scan | 97.6 / 91.8 | 99.9 / 99.0 | 37 s |
+| sample_11 p2 / p4 mixed document | 100.0 / 100.0 · 97.4 / 100.0 | 100.0 / 100.0 · 100.0 / 100.0 | 44 s · 35 s |
+| sample_14 Hindi scan | 98.2 / 100.0 | 98.9 / 98.0 | 97 s |
+| sample_18 handwritten form | 99.3 / 95.7 | 100.0 / 100.0 (handwriting 100%) | 46 s |
+| sample_20 phone photo | 80.6 / 100.0 | 99.0 / 100.0 | 46 s |
+| **Average** | **95.7 / 95.5, ~5 s a page** | **99.7 / 99.6, ~51 s a page** | |
+
+**Decision:** the ladder stays first: it is about 10x faster and already right on most pages. Qwen3-VL re-reads
+only pages still below 75% after Tesseract, PaddleOCR and TrOCR (sidebar switch, on when the model is set up).
+It gives no confidence score, so its reading counts as 80% and the page keeps a "check important values by hand" note.
+
+**AI summary**, tested on 8 samples (reports, newsletter, invoice, Hindi pages, product sheet, handwritten form,
+fake KYC form): 10-21 s each, accurate key facts; **no ID number was repeated**, also on the fake KYC form full of
+them (sample_19). It did repeat a (fake) car number from the parking form; small models can also add a detail
+that is not in the document, so the quick summary stays the exact one.
+
+**Memory:** Qwen3-VL takes ~6 GB while loaded (it keeps room for 4 requests at once), the translator ~3 GB. With
+both loaded (9 GB of 16) the laptop lagged, so the app now starts Ollama with only one model in memory at a time
+(`OLLAMA_MAX_LOADED_MODELS=1`) and lets a model go after 5 idle minutes. Switching models costs a few seconds.
+
+## 2026-12-07 - Screen: upload first, samples on the side, a little polish
+
+- **Upload first.** "Upload a PDF, a scan or a phone photo" is the first thing in the sidebar. The 20 test samples
+  moved into a small "No file at hand? Try a test sample" section; if both are chosen, the upload wins (and the
+  sample section says so). Tested: an uploaded PDF and an uploaded phone photo both run end to end.
+- **Welcome screen** (nothing chosen yet): "Start by uploading a document" plus three short cards on what the
+  pipeline does. The pipeline steps show as coloured badges: green = working, blue = uses the local AI,
+  grey = coming later.
+- **Before running:** a preview of page 1, the page count, and a Run button in the main area too.
+- **Results:** five boxed headline numbers; shorter button labels; one blue accent colour; a simpler top-right menu.

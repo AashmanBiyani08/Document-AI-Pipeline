@@ -2,7 +2,8 @@
 
 Takes PDFs and images, sorts every page (text / table / scanned / mixed / image / blank), pulls out the text and
 tables with the right tool, reads scans and photos with an OCR "ladder", works out the language, learns from
-corrections, and can summarise the document. Translation and layout rebuilding come next (Phase 3).
+corrections, summarises the document and translates it. All of it runs on your own computer, free, including the
+AI models. Rebuilding the translated document in its original layout comes next (Phase 3).
 
 **Try it online, nothing to install:** https://document-ai-pipeline.streamlit.app (demo mode: uploaded files are not stored; up to 10 pages per file; please use test documents only)
 
@@ -13,9 +14,10 @@ Project plan (goals, timeline, targets): `Plan.docx` · Every decision, with the
 PDF / image ─▶ 1 Intake ─▶ 2 Sort page ─┬─ text / table ─▶ read text + tables straight from the PDF (exact, instant)
                                         ├─ scanned / photo / garbled ─▶ OpenCV clean-up ─▶ OCR ladder:
                                         │      Tesseract ─(unsure)─▶ PaddleOCR ─(unsure lines)─▶ TrOCR handwriting
-                                        │      ─(optional)─▶ Claude ─(still unsure)─▶ flag for a person
+                                        │      ─(optional)─▶ local AI re-reads the page ─▶ flag for a person
                                         └─ mixed ─▶ both
             ─▶ final text per page (each line tagged with its source) ─▶ language ─▶ JSON / summary
+            ─▶ translate (optional, local AI: skip same-language text, reuse saved translations, check every number)
 Learning: corrections → word fixes + retrained sorter · OCR outcomes → router that skips Tesseract on hard pages
 ```
 
@@ -25,7 +27,9 @@ Learning: corrections → word fixes + retrained sorter · OCR outcomes → rout
 | `samples/` | 20 test documents, `labels.csv` (right page types) and `truth/` (right text of scanned pages) |
 | `src/pipeline.py` | the pipeline: intake, sorting, extraction, OCR ladder, language, final text |
 | `src/learning.py` | everything that learns: word fixes, page sorter, OCR router, cache, history |
-| `src/summary.py` | free offline summary · `src/ai.py` optional Claude summary / page reading |
+| `src/summary.py` | quick summary without AI (keyword clues, patterns, most-used words) |
+| `src/local_ai.py` | the local AI models (through Ollama): setup, AI summary, re-reading hard pages |
+| `src/translate.py` | translation (step 6), with the local AI |
 | `src/app.py` | demo screen (Streamlit) |
 | `src/batch.py` | process a whole folder |
 | `src/benchmark.py` | scores each OCR route against the answer keys |
@@ -38,18 +42,46 @@ The terminal line should start with `(.venv)`. If not: `source .venv/bin/activat
 
 | What | Command |
 |---|---|
-| Demo screen | `streamlit run src/app.py` → http://localhost:8501 (stop: Ctrl+C) |
-| A whole folder | `python src/batch.py "path/to/folder"` (default: the samples) |
+| Demo screen | `streamlit run src/app.py` → http://localhost:8501 (stop: Ctrl+C) · upload your own file, or open "Try a test sample" in the sidebar |
+| A whole folder | `python src/batch.py "path/to/folder"` (default: the samples) · add `--translate en` to translate too |
+| Translate one file | `python src/translate.py sample_12.pdf` · into another language: `--to hi` |
+| Set up the local AI (once) | `python src/local_ai.py --setup` · are the models ready: `python src/local_ai.py` |
 | Score the OCR | `python src/benchmark.py` |
 | Let it practise / retrain | `python src/learning.py --practice` · show what it learned: `python src/learning.py` |
 | Check all tools | `python src/check_tools.py` |
 
-## Optional: Claude features (paid)
-AI summary and "ask Claude to read unsure pages" need an Anthropic API key (console.anthropic.com).
-They are off without one and nothing is sent anywhere. To turn them on, before starting the demo screen:
+## Local AI (free, on your own computer)
+Two open AI models run on your own computer through [Ollama](https://ollama.com): free, they work offline, and
+the document never leaves the computer.
+
+| Model | Used for |
+|---|---|
+| **TranslateGemma 4B** (Google: Gemma 3 trained for translation, 55 languages) | 🌐 Translate every page into English, Hindi, Tamil, Chinese, French, Spanish or German |
+| **Qwen3-VL 4B** (Qwen team: also reads pictures; Apache 2.0 licence) | AI summary, and re-reading pages the OCR ladder is still unsure about |
+
+One-time setup (Mac):
 ```
-export ANTHROPIC_API_KEY="sk-ant-..."
+brew install ollama
+python src/local_ai.py --setup    # downloads both models once (5.5 GB), checks them, adds them to Ollama
 ```
+Only one of them: `--setup translation` (2.5 GB) or `--setup assistant` (3 GB). The demo screen starts Ollama by
+itself. (Not `ollama pull translategemma:4b`: Ollama's own copy is packaged for its older engine, and current
+Ollama cannot load it. `--setup` installs the models as llama.cpp files from Hugging Face instead.)
+
+- **Translation** (`src/translate.py`, the **🌐 Translate** button, `batch.py --translate`): each page is cut into
+  parts (a PDF paragraph, or a line of a scan; scan lines of one paragraph are joined so the model sees whole
+  sentences). Parts already in the target language and parts with no words (amounts, dates, codes) are kept as they
+  are; translations are saved in `data/translations.jsonl` and reused; every number in the original must still be in
+  the translation, otherwise it tries again and then flags the part for a person.
+- **AI summary** (button in the demo screen): a short written summary (what the document is, key facts, what
+  needs attention). It is told never to repeat ID numbers; in tests it never did, also on the fake KYC form.
+- **Re-reading hard pages** (switch in the sidebar): when Tesseract, PaddleOCR and TrOCR are still below 75% sure,
+  Qwen3-VL reads the page picture. It gives no confidence score, so such pages keep a "check important values by
+  hand" note.
+
+Memory while in use: about 3 GB for the translator, about 6 GB for Qwen3-VL. When the app starts Ollama itself
+(the usual case), only one model is kept in memory at a time; a model is let go after 5 minutes without use.
+Not available in the online demo.
 
 ## Online demo (Streamlit Community Cloud)
 Live at **https://document-ai-pipeline.streamlit.app**. The app is hosted from this repository: Streamlit Community Cloud installs `requirements.txt` (Python packages)
@@ -57,6 +89,8 @@ and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online i
 - uploaded files are processed and never stored; visitors cannot teach the system (no one changes results for others);
 - up to 10 pages and 25 MB per file;
 - the TrOCR handwriting model is left out (memory limit of the free host); PaddleOCR still reads handwriting;
+- the local AI (translation, AI summary, re-reading hard pages) is switched off: its models need a few GB of
+  memory, more than the free host has;
 - it sleeps after 12 hours without visitors; anyone opening the link can wake it (takes a minute or two).
 
 ## Setting up on another computer (macOS)
@@ -64,10 +98,11 @@ and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online i
 brew install python@3.11 tesseract tesseract-lang ghostscript
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt                  # the app (same as the online demo)
-pip install -r requirements-extra.txt            # + handwriting model, table checks, Claude (optional)
+pip install -r requirements-extra.txt            # + handwriting model, table checks
 # Camelot (in the extras) pulls in a second OpenCV package that clashes with PaddleOCR's - keep only one:
 pip uninstall -y opencv-python opencv-python-headless
 pip install --force-reinstall --no-deps opencv-contrib-python==4.10.0.84
 python src/check_tools.py      # first run downloads the PaddleOCR and TrOCR models
+# optional, the local AI (translation, AI summary):  brew install ollama  then  python src/local_ai.py --setup
 ```
 `requirements-lock-mac.txt` lists the exact version of every package on the original Mac.

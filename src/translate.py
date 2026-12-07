@@ -1,0 +1,258 @@
+"""
+translate.py - step 6: translate every page with a local AI model (free, private, works offline).
+
+How a page is translated:
+  1. Parts    - the page's final text is cut into parts: a PDF paragraph, or a line of a scan. Lines of a scan
+                that belong to one paragraph are joined first, so the model sees whole sentences.
+  2. Skip     - parts already in the target language, and parts with no words (numbers, amounts, dates, codes),
+                are kept exactly as they are: no AI needed, no time spent.
+  3. Reuse    - every good translation is saved in data/translations.jsonl, so the same text is never translated
+                twice (forms and invoices repeat "Name", "Date", "Total" a lot).
+  4. Translate - TranslateGemma 4B through Ollama, on this computer (local_ai.py), a few parts at a time.
+  5. Check    - every number in the original must still be in the translation (amounts, dates and ID numbers
+                must never change). If one is missing it tries once more; if it is still missing, the part is
+                flagged for a person to check.
+
+From the terminal:
+    python src/translate.py sample_12.pdf             translate a sample (or any file) into English and print it
+    python src/translate.py FILE --to hi              into Hindi (en, hi, ta, zh, fr, es, de, ...)
+"""
+
+import json
+import re
+import sys
+import time
+import unicodedata
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import local_ai as L  # noqa: E402
+import pipeline as P  # noqa: E402
+from learning import DATA, PUBLIC  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+# code -> (name, code TranslateGemma expects)
+LANGS = {"en": ("English", "en"), "hi": ("Hindi", "hi"), "ta": ("Tamil", "ta"), "zh": ("Chinese", "zh-Hans"),
+         "fr": ("French", "fr"), "es": ("Spanish", "es"), "de": ("German", "de"), "it": ("Italian", "it"),
+         "pt": ("Portuguese", "pt"), "nl": ("Dutch", "nl"), "bn": ("Bengali", "bn"), "mr": ("Marathi", "mr"),
+         "te": ("Telugu", "te"), "kn": ("Kannada", "kn"), "ml": ("Malayalam", "ml"), "gu": ("Gujarati", "gu"),
+         "ur": ("Urdu", "ur"), "ar": ("Arabic", "ar"), "ru": ("Russian", "ru"), "ja": ("Japanese", "ja"),
+         "ko": ("Korean", "ko")}
+TARGETS = ["en", "hi", "ta", "zh", "fr", "es", "de"]  # offered in the demo screen
+PROMPT_VERSION = 1  # bump when the prompt changes, so translations made with the old prompt are not reused
+# The prompt format TranslateGemma was trained with (from its model page; note the two blank lines)
+PROMPT = ("You are a professional {sl} ({sc}) to {tl} ({tc}) translator. Your goal is to accurately convey the "
+          "meaning and nuances of the original {sl} text while adhering to {tl} grammar, vocabulary, and cultural "
+          "sensitivities.\nProduce only the {tl} translation, without any additional explanations or commentary. "
+          "Please translate the following {sl} text into {tl}:\n\n\n{text}")
+SENTENCE_END = tuple(".।?!:;。！？")
+LONG_LINE = 8          # words; a scan line this long that doesn't end a sentence continues on the next line
+MAX_PART = 1200        # characters; longer paragraphs are cut, so one request never gets huge
+CODE = re.compile(r"^[\w./@:+#%₹$€£-]*\d[\w./@:+#%₹$€£-]*$")  # one word containing a digit: ID, amount, date
+WORKERS = 4            # parts translated at the same time (local_ai.start lets Ollama answer 4 at once)
+
+
+def name(code):
+    return LANGS.get(code, (code, code))[0]
+
+
+def parts_of(segments):
+    """Cut a page's lines into parts to translate: [{"text", "segments": [line indexes]}]."""
+    parts = []
+    for i, s in enumerate(segments):
+        text = s["text"].strip()
+        if not text:
+            continue
+        prev = parts[-1] if parts else None
+        if (prev and prev["scan"] and s["source"] != "PDF text" and len(prev["text"]) < MAX_PART
+                and len(prev["last"].split()) >= LONG_LINE and not prev["last"].endswith(SENTENCE_END)):
+            prev["text"] += " " + text   # the scan line before ran on into this one: same paragraph
+            prev["segments"].append(i)
+            prev["last"] = text
+        else:
+            parts.append({"text": text, "segments": [i], "scan": s["source"] != "PDF text", "last": text})
+    return [{"text": p["text"], "segments": p["segments"]} for p in parts]
+
+
+INDIC_CJK = {"Devanagari": "hi", "Tamil": "ta", "Chinese": "zh"}
+
+
+def part_language(text, page_langs):
+    """Language of one part. Short parts (labels, names) are too short for a language detector, so:
+    any Hindi/Tamil/Chinese letters decide it; otherwise the page's Latin-script language; otherwise English."""
+    code = P.detect_language(text).split("+")[0]   # "hi+en" (Hindi with English words) -> Hindi
+    if code != "-":
+        return code
+    scripts = Counter(P.script_of(c) for c in text)
+    other = [(n, INDIC_CJK[s]) for s, n in scripts.items() if s in INDIC_CJK and n >= 2]
+    if other:                                       # "नाम: Kavya" -> Hindi
+        return max(other)[1]
+    if scripts["Latin"]:
+        latin = [c for c in page_langs if c not in INDIC_CJK.values()]
+        return latin[0] if latin else "en"          # "Total" on a French page -> French; on a Hindi page -> English
+    return "-"
+
+
+def nothing_to_translate(text):
+    """No words at all, or a single code/number/e-mail/web address: nothing a translator should touch."""
+    t = text.strip()
+    if not any(ch.isalpha() for ch in t):
+        return True
+    return " " not in t and bool(CODE.match(t) or "@" in t or t.lower().startswith(("http", "www.")))
+
+
+def numbers(text):
+    """The numbers in a text, written the same way: any script's digits -> 0-9, grouping/decimal marks dropped
+    (so ₹1,25,000 == 125,000 and 241.50 == 241,50)."""
+    t = "".join(str(unicodedata.digit(c)) if c.isdigit() else c for c in text)
+    return Counter(re.sub(r"\D", "", m) for m in re.findall(r"\d(?:[\d,.]*\d)?", t))
+
+
+def numbers_kept(original, translation):
+    return not (numbers(original) - numbers(translation))
+
+
+def _read_jsonl(path):
+    """Rows of a .jsonl file; a damaged line (e.g. the program was stopped while writing it) is skipped."""
+    if not path.exists():
+        return []
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    return rows
+
+
+class Translator:
+    def __init__(self, model=L.TRANSLATE_MODEL, use_saved=True):
+        self.model = model
+        self.path = DATA / "translations.jsonl"
+        self.use_saved = use_saved
+        self.saved = {}
+        if use_saved:
+            for row in _read_jsonl(self.path):
+                self.saved[(row["model"], row["v"], row["from"], row["to"], row["text"])] = row["translation"]
+
+    def _key(self, text, src, tgt):
+        return (self.model, PROMPT_VERSION, src, tgt, text)
+
+    def _save(self, key, translation):
+        self.saved[key] = translation
+        if PUBLIC or not self.use_saved:  # online demo: nothing is stored
+            return
+        DATA.mkdir(parents=True, exist_ok=True)
+        model, v, src, tgt, text = key
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"model": model, "v": v, "from": src, "to": tgt, "text": text,
+                                "translation": translation}, ensure_ascii=False) + "\n")
+
+    def ai_translate(self, text, src, tgt):
+        """Ask the model, check the numbers, retry once if needed. Returns (translation, flag or None)."""
+        sl, sc = LANGS.get(src, (src, src))
+        tl, tc = LANGS.get(tgt, (tgt, tgt))
+        prompt = PROMPT.format(sl=sl, sc=sc, tl=tl, tc=tc, text=text)
+        limit = min(4096, 64 + 3 * len(text))   # far more than a real translation needs; stops a runaway answer
+        first, problem = None, None
+        for temperature, seed in ((0.0, 0), (0.3, 7)):   # second try: a little variation
+            try:
+                out, why = L.chat(prompt, self.model, max_tokens=limit, temperature=temperature, seed=seed)
+            except RuntimeError as e:
+                return text, f"not translated ({e}) - original kept"
+            if not out:
+                continue
+            if why == "length":
+                problem = problem or "the translation was cut off (too long) - check by hand"
+            elif not numbers_kept(text, out):
+                problem = problem or "a number in the original is missing from the translation - check by hand"
+            else:
+                return out, None
+            first = first or out
+        if first:
+            return first, problem
+        return text, "the AI gave no translation - original kept"
+
+    def translate_page(self, result, target, progress=None):
+        """Translate one page result (from pipeline.process_page). progress(fraction) is called as parts finish."""
+        t0 = time.time()
+        parts = []
+        for p in parts_of(result.get("segments", [])):
+            src = part_language(p["text"], result.get("languages", []))
+            how = ("kept: no words to translate" if nothing_to_translate(p["text"]) else
+                   "kept: language unclear" if src == "-" else
+                   f"kept: already {name(target)}" if src == target else None)
+            parts.append({"from": src, "text": p["text"], "segments": p["segments"],
+                          "translation": p["text"] if how else None, "how": how})
+        todo = {}  # identical parts on a page are translated once
+        for p in parts:
+            if p["how"] is None:
+                key = self._key(p["text"], p["from"], target)
+                if key in self.saved:
+                    p["translation"], p["how"] = self.saved[key], "reused"
+                else:
+                    todo.setdefault(key, []).append(p)
+        if todo:
+            with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+                jobs = {pool.submit(self.ai_translate, key[4], key[2], key[3]): key for key in todo}
+                for n, job in enumerate(as_completed(jobs), 1):
+                    key = jobs[job]
+                    out, flag = job.result()
+                    if flag is None:
+                        self._save(key, out)
+                    for p in todo[key]:
+                        p["translation"], p["how"] = out, "AI"
+                        if flag:
+                            p["flag"] = flag
+                    if progress:
+                        progress(n / len(todo))
+        flags = [f"“{p['text'][:50]}…”: {p['flag']}" for p in parts if p.get("flag")]
+        return {"to": target, "model": self.model, "parts": parts,
+                "text": "\n".join(p["translation"] for p in parts), "flags": flags,
+                "seconds": round(time.time() - t0, 1)}
+
+
+def counts(page_translations):
+    """How many parts were translated by AI / reused / kept, over a list of translate_page results."""
+    c = Counter(p["how"].split(":")[0] for t in page_translations for p in t["parts"])
+    return {"AI": c["AI"], "reused": c["reused"], "kept": c["kept"]}
+
+
+def main():
+    args = sys.argv[1:]
+    target = args[args.index("--to") + 1] if "--to" in args else "en"
+    files = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--to")]
+    if not files:
+        print(__doc__)
+        return
+    ok, msg = L.status()
+    if not ok:
+        print(msg)
+        return
+    from learning import Learner
+    path = Path(files[0]) if Path(files[0]).exists() else ROOT / "samples" / files[0]
+    data, learner = path.read_bytes(), Learner()
+    settings = {"mode": "Auto", "lang": "auto", "ai_reread": False}
+    key = learner.cache_key(data, settings)
+    results = learner.cache_get(key)
+    if results is None:
+        results = [P.process_page(page, i, learner=learner) for i, page in enumerate(P.open_document(data, path.name), 1)]
+        learner.cache_put(key, results)
+    translator, done = Translator(), []
+    for r in results:
+        t = translator.translate_page(r, target)
+        done.append(t)
+        c = counts([t])
+        print(f"\n=== Page {r['page']} ({', '.join(map(name, r['languages'])) or '-'} -> {name(target)}): "
+              f"{t['seconds']} s, {c['AI']} part(s) by AI, {c['reused']} reused, {c['kept']} kept ===")
+        print(t["text"])
+        for fl in t["flags"]:
+            print("  ⚠", fl)
+    print(f"\nTotal: {sum(t['seconds'] for t in done):.1f} s for {len(done)} page(s)")
+
+
+if __name__ == "__main__":
+    main()

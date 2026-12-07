@@ -4,4 +4,3 @@ transformers==5.24.1
 sentencepiece==0.2.3
 camelot-py==2.2.0      # table checks in src/check_tools.py
 pdfplumber==0.11.11
-anthropic==2.15.0      # optional paid Claude features (summary, reading hard pages)

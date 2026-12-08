@@ -486,3 +486,16 @@ hidden, and learning stays as it is (`SHARED_DEMO=1`). Tested: wrong code refuse
 scanned sample read and sorted right, translation ready, and nothing in `data/` changed; the link opened from the
 internet. Limits: only while the laptop is on and the script runs; a new link each time (a fixed one would need a
 Cloudflare account and a domain name); visitors share the laptop's speed.
+
+## 2026-12-08 - Online demo stopped after a push: old modules kept in memory
+
+**What happened.** After the two pushes above, the online demo showed `ImportError` on start. The pushed code was
+right (`learning.py` has `SHARED`): Streamlit Community Cloud had put the new files in place and ran the new `app.py`,
+but kept the `learning` and `translate` modules it had imported before the push, so the new `app.py` met the old
+`learning.py`. Reproduced on the Mac by loading the old modules first and then running the new `app.py`: same error.
+
+**Fix.** `app.py` remembers when our files (`pipeline`, `learning`, `translate`, `local_ai`, `summary`) were last
+changed. If they changed since they were imported, it imports them again and empties the caches (models and results
+made by the old code). Tested: old modules in memory → the app starts with the new ones; a later push → imported
+again once; normal clicks → nothing imported again; the shared-link access code still works. A push no longer needs
+a manual "Reboot app" in the Streamlit dashboard.

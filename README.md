@@ -96,6 +96,18 @@ and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online i
   memory, more than the free host has;
 - it sleeps after 12 hours without visitors; anyone opening the link can wake it (takes a minute or two).
 
+## Share it with every feature (a link from your laptop)
+The online demo is always on, but leaves out the local AI. To let other people use everything (translation, AI
+summary, handwriting, 4 pages at a time), share the app from your laptop through a free Cloudflare link:
+```
+brew install cloudflared     # once
+./share.sh                   # prints a link and an access code to send; Ctrl+C stops sharing
+```
+- Visitors change nothing: their files, corrections and translations are not kept, and what the system learned
+  stays as it is. They need the access code (`./share.sh mycode` picks your own).
+- The link works only while the laptop is on and `share.sh` runs (it keeps the laptop awake), and it is new every
+  time. Everyone uses your laptop, so with several people at once it gets slower.
+
 ## Setting up on another computer (macOS)
 ```
 brew install python@3.11 tesseract tesseract-lang ghostscript

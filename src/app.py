@@ -5,6 +5,7 @@ Start it from the project folder:   streamlit run src/app.py     (opens http://l
 """
 
 import csv
+import hmac
 import json
 import os
 import sys
@@ -19,7 +20,7 @@ import local_ai as LAI  # noqa: E402
 import pipeline as P  # noqa: E402
 import summary as S  # noqa: E402
 import translate as T  # noqa: E402
-from learning import PUBLIC, Learner  # noqa: E402
+from learning import PUBLIC, SHARED, Learner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_PAGES = int(os.environ.get("MAX_PAGES", "10" if PUBLIC else "0"))  # 0 = no limit
@@ -38,6 +39,17 @@ MODES = {"Auto": "Auto ladder (recommended)", "Tesseract": "Tesseract only (fast
          "PaddleOCR": "PaddleOCR only (AI)"}
 
 st.set_page_config(page_title="Document AI Pipeline", page_icon="📄", layout="wide")
+
+SHARE_CODE = os.environ.get("SHARE_CODE", "")
+if SHARED and SHARE_CODE and not st.session_state.get("code_ok"):  # shared link: only people with the code get in
+    st.title("📄 Document AI Pipeline")
+    code = st.text_input("Access code", type="password", help="The person who sent you the link has it.")
+    if hmac.compare_digest(code.strip(), SHARE_CODE):
+        st.session_state["code_ok"] = True
+        st.rerun()
+    if code:
+        st.error("That code isn't right.")
+    st.stop()
 
 
 @st.cache_resource
@@ -96,6 +108,10 @@ if PUBLIC:
             f"**not kept** after processing. Please don't upload confidential or personal documents. "
             f"Up to {MAX_PAGES} pages and 25 MB per file. The first scanned page can take up to a minute "
             f"while the AI reader loads.")
+if SHARED:
+    st.info("🔗 **Shared from the owner's computer**, with every feature. Files you upload are read on that computer "
+            "and **not kept**, and nothing you do changes the system. Please don't upload confidential or personal "
+            "documents.")
 
 # ----------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -140,16 +156,16 @@ with st.sidebar:
                    f"(rules {so['rules_accuracy']:.0%} vs learned {so['learned_accuracy']:.0%} on {so['examples']} pages)")
     st.caption(f"**OCR router:** {'active' if ro.get('active') else 'still learning'} - "
                f"learned from {ro.get('examples', 0)} OCR pages")
-    if PUBLIC:
-        st.caption("Learning is read-only in the online demo: visitors' files and corrections are never saved.")
+    if learner.readonly:
+        st.caption("Learning is read-only for visitors: their files and corrections are never saved.")
     if s["avg_seconds_ocr_page"]:
         st.caption(f"**Average time per OCR page so far:** {s['avg_seconds_ocr_page']:.1f} s")
-    if learner.fixes:
+    if learner.fixes and not SHARED:  # the owner's word fixes may come from their own documents
         with st.expander("Learned word fixes"):
             for wrong, fix in list(learner.fixes.items()):
                 cc = st.columns([3, 1])
                 cc[0].write(f"`{wrong}` → `{fix['to']}` ({fix['times']}x)")
-                if cc[1].button("forget", key=f"forget_{wrong}"):
+                if not learner.readonly and cc[1].button("forget", key=f"forget_{wrong}"):
                     learner.forget_fix(wrong)
                     st.rerun()
 
@@ -400,13 +416,13 @@ def show_page(r):
             st.dataframe(df, hide_index=True, width="stretch")
 
         with st.expander("✏️ Teach the system (correct this page)"):
-            if PUBLIC:
-                st.caption("Switched off in the online demo, so one visitor can't change results for everyone "
-                           "else. It works in the version that runs on your own laptop.")
+            if learner.readonly:
+                st.caption("Switched off for visitors (online demo and shared link), so one visitor can't change "
+                           "results for everyone else. It works in the owner's own copy.")
             with st.form(f"teach_{run_id}_{r['page']}"):
                 new_type = st.selectbox("Correct page type", TYPES, index=TYPES.index(r["type"]))
                 new_text = st.text_area("Correct text (fix any wrong words)", r["final_text"], height=220)
-                if st.form_submit_button("Save correction", type="primary", disabled=PUBLIC):
+                if st.form_submit_button("Save correction", type="primary", disabled=learner.readonly):
                     for msg in learner.save_feedback(name, r, new_type, new_text):
                         st.success(msg)
                     st.caption("Run the pipeline again to see it applied.")

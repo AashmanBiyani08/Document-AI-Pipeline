@@ -30,7 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import local_ai as L  # noqa: E402
 import pipeline as P  # noqa: E402
-from learning import DATA, PUBLIC  # noqa: E402
+from learning import DATA, PUBLIC, SHARED  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 # code -> (name, code TranslateGemma expects)
@@ -143,7 +143,7 @@ class Translator:
 
     def _save(self, key, translation):
         self.saved[key] = translation
-        if PUBLIC or not self.use_saved:  # online demo: nothing is stored
+        if PUBLIC or SHARED or not self.use_saved:  # online demo or shared link: nothing is stored
             return
         DATA.mkdir(parents=True, exist_ok=True)
         model, v, src, tgt, text = key

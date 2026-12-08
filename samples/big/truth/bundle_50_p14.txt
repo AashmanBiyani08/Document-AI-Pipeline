@@ -1,0 +1,28 @@
+Bluefin Insurance - KYC Form
+Customer details
+Full name
+Date of birth
+Aadhaar number
+PAN
+Mobile
+Email
+Address
+Bank account no.
+IFSC
+Bank
+ALL DETAILS ON THIS FORM ARE FAKE SAMPLE DATA FOR PII-MASKING TESTS.
+Numbers follow the real formats but belong to no one.
+RAHUL SAMPLEKUMAR
+01-01-1990
+0000 1111 2222
+ABCDE1234F
++91 98765 43210
+rahul.sample@example.com
+Flat 0, Sample Residency, Test Nagar, Pune 411000
+000012345678
+FAKE0001234
+Kestrel Co-operative Bank (fictional)
+Declaration
+I confirm the details above are correct. I agree to the terms of the policy.
+Signature: ________________          Date: 28-11-2026
+SAMPLE - NOT REAL

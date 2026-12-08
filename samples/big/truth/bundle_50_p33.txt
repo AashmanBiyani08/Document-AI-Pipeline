@@ -1,0 +1,95 @@
+Date
+Narration
+Withdrawal
+Deposit
+Balance
+20-09-2026
+Interest credit
+3,197.78
+33,883.26
+20-09-2026
+ECS/Electricity Board
+8,050.49
+25,832.77
+21-09-2026
+IMPS/R Sharma
+7,014.09
+32,846.86
+21-09-2026
+NEFT/Salary Tealeaf Tech
+72,000.00
+104,846.86
+22-09-2026
+ECS/Electricity Board
+7,758.29
+97,088.57
+22-09-2026
+UPI/Grocery Mart
+3,981.84
+93,106.73
+23-09-2026
+NEFT/Salary Tealeaf Tech
+72,000.00
+165,106.73
+23-09-2026
+ECS/Electricity Board
+8,275.07
+156,831.66
+24-09-2026
+ECS/Electricity Board
+2,589.74
+154,241.92
+24-09-2026
+NEFT/Salary Tealeaf Tech
+72,000.00
+226,241.92
+25-09-2026
+ECS/Electricity Board
+2,859.61
+223,382.31
+25-09-2026
+NEFT/Salary Tealeaf Tech
+72,000.00
+295,382.31
+26-09-2026
+IMPS/R Sharma
+8,971.03
+304,353.34
+26-09-2026
+ATM WDL Andheri
+6,523.14
+297,830.20
+27-09-2026
+NEFT/Salary Tealeaf Tech
+72,000.00
+369,830.20
+27-09-2026
+UPI/Cafe Lumen
+431.66
+369,398.54
+28-09-2026
+ECS/Electricity Board
+7,462.72
+361,935.82
+28-09-2026
+Interest credit
+5,911.05
+367,846.87
+29-09-2026
+ATM WDL Andheri
+643.01
+367,203.86
+29-09-2026
+UPI/Grocery Mart
+7,244.73
+359,959.13
+30-09-2026
+ECS/Electricity Board
+7,570.10
+352,389.03
+30-09-2026
+ATM WDL Andheri
+8,834.51
+343,554.52
+Closing balance: INR 343,554.52
+This is a computer-generated statement. Fictional data for testing.

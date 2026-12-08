@@ -28,7 +28,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.1"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.2"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract
@@ -36,6 +36,8 @@ PADDLE_LINE_GOOD = 0.80        # PaddleOCR line score below this -> try the hand
 REVIEW_BELOW = 75              # final page confidence below this -> flag for a person
 AI_READ_CONF = 80              # a page read by the local AI (which gives no score of its own) - flagged separately
 PADDLE_MAX_SIDE = 1800         # PaddleOCR reads a smaller picture: ~5x faster, same accuracy in tests
+BLANK_INK = 0.005              # a scanned page of plain paper with less ink than this (0.5%) may be an empty sheet;
+                               # PaddleOCR takes one look before it is called blank (a title line alone is ~0.1-0.3%)
 
 # ------------------------------------------------------------------ 1. INTAKE
 
@@ -201,9 +203,24 @@ def find_paper(gray):
     return out[y0:y1, x0:x1].copy(), True
 
 
-def prepare(page):
-    """Cut out the paper (photos), clean the picture, turn it upright, straighten the tilt."""
-    gray, cut = find_paper(page_image(page))
+def ink_share(gray):
+    """Share of the page that is dark ink. Specks are smoothed away first; grey paper and scanner grain don't count."""
+    return float((cv2.medianBlur(gray, 3) < 160).mean())
+
+
+def plain_paper(gray):
+    """True when the page is one even paper tone with at most a few marks on it, not a pale picture."""
+    lo, hi = np.percentile(cv2.medianBlur(gray, 5), [2, 98])
+    return hi - lo < 40
+
+
+def prepare(page, paper=None):
+    """Cut out the paper (photos), clean the picture, turn it upright, straighten the tilt.
+    paper: (gray, cut) from an earlier call, to skip cutting it out (and the blank check) a second time."""
+    gray, cut = paper or find_paper(page_image(page))
+    ink = ink_share(gray)
+    if paper is None and ink < BLANK_INK and plain_paper(gray):  # maybe an empty sheet: ocr_page checks it
+        return {"gray": gray, "paper_cut": cut, "ink": ink, "maybe_blank": True}
     bw = clean_scan(gray)
     turn, script, osd_conf = orientation(bw)
     if turn in (90, 180, 270) and osd_conf >= 2:
@@ -214,7 +231,7 @@ def prepare(page):
     tilt = find_tilt(bw)
     gray = rotate(gray, tilt)
     return {"gray": gray, "bw": clean_scan(gray), "turn": turn, "tilt": -tilt, "script": script, "osd_conf": osd_conf,
-            "paper_cut": cut}
+            "paper_cut": cut, "ink": ink, "maybe_blank": False}
 
 
 # ------------------------------------------------------------------ 3. the OCR engines (each returns lines)
@@ -363,8 +380,29 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
     timings, steps = {}, []
     t = time.time()
     prep = prepare(page)
+    if prep["maybe_blank"]:
+        # Very little ink on plain paper. PaddleOCR's text finder ignores specks and scanner grain, so if it finds no
+        # writing the page is an empty sheet: skip the rest (Tesseract would read specks as letters, and the local AI
+        # would spend ~40 s on nothing). If it finds a title, a signature or a page number, read the page in full.
+        timings["clean + straighten"] = time.time() - t
+        t = time.time()
+        try:
+            found = run_paddle(prep["gray"], "eng" if lang == "auto" else lang)
+        except Exception:  # noqa: BLE001  can't check here: read the page the normal way
+            found = None
+        timings["PaddleOCR"] = time.time() - t
+        if found == []:
+            return {"mode": mode, "ocr_language": "-", "lines": [], "ai_read": False, "text": "", "confidence": 0.0,
+                    "words": 0, "blank": True, "quality": {"ink": round(prep["ink"], 4)},
+                    "steps": [f"almost no ink on the page ({prep['ink']:.2%}) and PaddleOCR found no writing: "
+                              "an empty sheet"],
+                    "tilt_fixed_deg": 0.0, "turned_deg": 0, "timings": {k: round(v, 2) for k, v in timings.items()},
+                    "_cleaned_png": png_bytes(prep["gray"])}
+        steps.append(f"very little ink ({prep['ink']:.2%}), but PaddleOCR found writing: read the page in full")
+        t = time.time()
+        prep = prepare(page, (prep["gray"], prep["paper_cut"]))
     quality = image_quality(prep)
-    timings["clean + straighten"] = time.time() - t
+    timings["clean + straighten"] = timings.get("clean + straighten", 0) + time.time() - t
     if prep["paper_cut"]:
         steps.append("cut the document out of the photo background")
     if lang == "auto":
@@ -387,7 +425,7 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
         except Exception as e:  # noqa: BLE001  an AI reader failing must never break the page
             paddle = None
             steps.append(f"PaddleOCR could not run here ({type(e).__name__}), kept Tesseract's reading")
-        timings["PaddleOCR"] = time.time() - t
+        timings["PaddleOCR"] = timings.get("PaddleOCR", 0) + time.time() - t
         if paddle is not None:
             steps.append(f"PaddleOCR {page_conf(paddle):.0f}%")
             if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines):
@@ -535,12 +573,16 @@ def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, le
             if fixed:
                 result["ocr"]["text"] = lines_text(result["ocr"]["lines"])
                 result["route"].append(f"{fixed} learned word fix(es) applied")
+        if result["ocr"].get("blank"):  # a scanned empty sheet
+            page_type = result["type"] = "blank"
+            result["reason"] = (f"a scanned page with almost no ink ({result['ocr']['quality']['ink']:.2%}) and no "
+                                "writing PaddleOCR could find: an empty sheet")
         # A full-page picture with hardly any words is a photo/graphic, not a scanned document
-        if page_type == "scanned" and result["ocr"]["words"] < 15:
+        elif page_type == "scanned" and result["ocr"]["words"] < 15:
             page_type = result["type"] = "image"
             result["reason"] = (f"full-page picture, but OCR found only {result['ocr']['words']} words "
                                 "-> a photo/graphic, not a scanned document")
-        if result["ocr"]["confidence"] < REVIEW_BELOW:
+        if result["ocr"]["confidence"] < REVIEW_BELOW and page_type != "blank":
             result["flags"].append(f"low OCR confidence ({result['ocr']['confidence']:.0f}%) - check by hand")
         if result["ocr"].get("ai_read"):
             result["flags"].append("the OCR readers were unsure, so the local AI read this page; it gives no "

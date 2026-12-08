@@ -402,7 +402,7 @@ page that read differently with 4 and 6 threads; most likely a scanned blank she
 close to its 6-second limit, so under load it sometimes ran out of time. After the fix that page never reaches
 Tesseract, and all 34 pages read the same in every run.
 
-**Recommendation (not decided yet):** threads in the reading step only - 4 workers sharing one PaddleOCR, all PDF
+**Recommendation (done the same day in 1.3, below):** threads in the reading step only - 4 workers sharing one PaddleOCR, all PDF
 work and all learning in the main thread (the pattern translation already uses). ~1.6x faster on scanned pages, no
 extra memory, same results. Not separate programs on this laptop; they suit a batch server with plenty of memory,
 where each machine or program takes whole files from a queue.
@@ -427,7 +427,7 @@ only 11.5 s of the 105 s (Tesseract's share on them), so on a big file the speed
 from this training.
 
 **Found, not fixed yet:**
-- Page 33 (clean scan of the bank statement, sample_05 p2): Tesseract read only the last two table rows and the
+- (Fixed the same day in 1.3, below.) Page 33 (clean scan of the bank statement, sample_05 p2): Tesseract read only the last two table rows and the
   closing line (28 of 136 words) but was 92% sure of them, so the ladder stopped. A page's confidence says how sure
   the reader is of what it read, not how much it missed. Idea: compare the words read with the ink on the page, and
   go on to PaddleOCR when far too few words came out.
@@ -435,3 +435,40 @@ from this training.
   were missed. Its answer key also has broken Hindi letters (it comes from the PDF's own text layer).
 - Pages 48 and 20 score only 61% and 80% on letters, but every word was found: only the reading order differs
   (two columns; a phone photo).
+
+## 2026-12-08 - Pipeline 1.3: "did Tesseract read the whole page?" check, and 4 reading threads
+
+**Problem (found with the 50-page file).** On page 33, a clean scan of a bank-statement table, Tesseract read only
+the last two rows and the closing line (28 of 136 words) but was 92% sure of them, so the ladder stopped there:
+27% accuracy, and nothing flagged it. A reader's confidence says how sure it is of what it read, not whether it
+read everything on the page.
+
+**Fix: a coverage check** (`coverage()`, `MIN_COVER` = 80%, ~20 ms a page). OpenCV finds the page's writing (dark
+ink without table rulings, frames and specks) and checks how much of it lies inside the lines Tesseract read. Below
+80%, Tesseract's reading doesn't count as good enough, however sure it is, and PaddleOCR reads the page. PaddleOCR's
+reading wins if it is surer, or if it covers clearly more and is at least 75% sure. If writing is still left
+unread (or PaddleOCR cannot run, or the user chose "Tesseract only"), the page's confidence drops to the share that
+was read, so a person is asked to check it. The router learns the same rule: "Tesseract was good enough" now means
+sure *and* covering the page.
+
+Cut-off chosen on all 50 pages. Tesseract's lines covered 85-100% of the writing on every page it read fully; page 33:
+15% (PaddleOCR 100%); page 14, an old yellowed copy: 74% (70 of PaddleOCR's 89 words, 77% accuracy), the same problem
+in a milder form. Digital pages drawn as pictures: 100%. With 80% no other scanned page was sent on needlessly.
+
+**Threads** (built as the earlier test suggested). Each page now has three parts: `start_page` (everything that uses
+the PDF library: measure, sort, text, tables, draw the picture), `ocr_page` (the OCR ladder, on the picture only)
+and `finish_page` (what the router learns, word fixes, flags, final text). `process_pages(..., workers=4)` runs the
+first and last parts in the main thread and the OCR in 4 worker threads; PaddleOCR and TrOCR have one lock each, so
+the workers take turns with the one copy; at most 8 page pictures wait in memory, however long the document. The
+app uses 4 workers on a computer and 1 in the online demo (little memory); `batch.py` uses 4.
+
+| All 50 pages, readers already loaded | 1.2 | 1.3, one at a time | 1.3, 4 threads |
+|---|---|---|---|
+| Time | 164 s | 180 s (+2 pages now read in full) | **115 s (1.57x faster)** |
+| Sorted right | 50/50 | 50/50 | 50/50 |
+| OCR accuracy (26 answer keys) | 90.5% | **93.5%** | 93.5% |
+| Page 33 / page 14 | 27% / 77% | **99.9% / 81%** | same |
+| Same text as one at a time | - | - | all 50 pages |
+| Peak memory | 2.7-3.9 GB | 3.1 GB | 3.1 GB (threads add none) |
+
+In the app (same file, including ~12 s to load the readers): 183 s -> **131 s**, 50/50 sorted right, none to review. The app's "Processing time" is now the real time from start to end; before, it added up the pages' own times, which overlap when 4 pages are read at once (that sum came to 506 s). Time a page spends waiting for its turn with PaddleOCR or TrOCR no longer counts as time spent on that page.

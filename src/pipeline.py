@@ -19,8 +19,11 @@ Steps 6 (translate) and 7 (rebuild layout) come in Phase 3.
 """
 
 import os
+import threading
 import time
 import unicodedata
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 
 import cv2
 import numpy as np
@@ -28,14 +31,16 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.2"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.3"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
-TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract
+TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
+MIN_COVER = 0.8                # ... and only if its lines cover at least this share of the page's writing (80%)
 PADDLE_LINE_GOOD = 0.80        # PaddleOCR line score below this -> try the handwriting model
 REVIEW_BELOW = 75              # final page confidence below this -> flag for a person
 AI_READ_CONF = 80              # a page read by the local AI (which gives no score of its own) - flagged separately
 PADDLE_MAX_SIDE = 1800         # PaddleOCR reads a smaller picture: ~5x faster, same accuracy in tests
+READ_WORKERS = 4               # pages read at the same time (threads) by the app on a computer (decision log)
 BLANK_INK = 0.005              # a scanned page of plain paper with less ink than this (0.5%) may be an empty sheet;
                                # PaddleOCR takes one look before it is called blank (a title line alone is ~0.1-0.3%)
 
@@ -215,9 +220,10 @@ def plain_paper(gray):
 
 
 def prepare(page, paper=None):
-    """Cut out the paper (photos), clean the picture, turn it upright, straighten the tilt.
-    paper: (gray, cut) from an earlier call, to skip cutting it out (and the blank check) a second time."""
-    gray, cut = paper or find_paper(page_image(page))
+    """Cut out the paper (photos), clean the picture, turn it upright, straighten the tilt. page: a PDF page, or
+    its picture from page_image(). paper: (gray, cut) from an earlier call, to skip cutting it out (and the
+    blank check) a second time."""
+    gray, cut = paper or find_paper(page if isinstance(page, np.ndarray) else page_image(page))
     ink = ink_share(gray)
     if paper is None and ink < BLANK_INK and plain_paper(gray):  # maybe an empty sheet: ocr_page checks it
         return {"gray": gray, "paper_cut": cut, "ink": ink, "maybe_blank": True}
@@ -237,6 +243,24 @@ def prepare(page, paper=None):
 # ------------------------------------------------------------------ 3. the OCR engines (each returns lines)
 
 _MODELS = {}  # OCR models are slow to load, so keep them after the first use
+_MODEL_LOCKS, _LOCKS_GUARD, _WAITS = {}, threading.Lock(), threading.local()
+
+
+@contextmanager
+def using_model(name):
+    """Take a model's lock: reading threads take turns with the one copy (it can't read two pages at once).
+    The time spent waiting for it is noted (waited()), so waiting doesn't count as time spent on a page."""
+    with _LOCKS_GUARD:
+        lock = _MODEL_LOCKS.setdefault(name, threading.Lock())
+    t = time.time()
+    with lock:
+        _WAITS.seconds = waited() + time.time() - t
+        yield
+
+
+def waited():
+    """Seconds this thread has spent waiting for a shared reader so far."""
+    return getattr(_WAITS, "seconds", 0.0)
 
 
 TESSERACT_TIMEOUT = 6  # seconds; on very noisy pages Tesseract can grind for 20 s+ and still fail
@@ -281,15 +305,16 @@ PADDLE_REC = {"eng": "PP-OCRv6_small_rec", "chi_sim": "PP-OCRv6_small_rec",
 def run_paddle(gray, lang):
     from paddleocr import PaddleOCR
     rec = PADDLE_REC.get(lang, "PP-OCRv6_small_rec")
-    if rec not in _MODELS:
-        # enable_mkldnn=False: on Intel/AMD Linux servers (e.g. the online demo) Paddle's oneDNN speed-up crashes
-        # with these models ("ConvertPirAttribute2RuntimeAttribute not support"); Apple chips never use it
-        _MODELS[rec] = PaddleOCR(text_detection_model_name="PP-OCRv6_small_det", text_recognition_model_name=rec,
-                                 use_doc_orientation_classify=False, use_doc_unwarping=False,
-                                 use_textline_orientation=False, enable_mkldnn=False)
     scale = min(1.0, PADDLE_MAX_SIDE / max(gray.shape))
     small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else gray
-    res = _MODELS[rec].predict(cv2.cvtColor(small, cv2.COLOR_GRAY2BGR))[0]
+    with using_model(rec):
+        if rec not in _MODELS:
+            # enable_mkldnn=False: on Intel/AMD Linux servers (e.g. the online demo) Paddle's oneDNN speed-up crashes
+            # with these models ("ConvertPirAttribute2RuntimeAttribute not support"); Apple chips never use it
+            _MODELS[rec] = PaddleOCR(text_detection_model_name="PP-OCRv6_small_det", text_recognition_model_name=rec,
+                                     use_doc_orientation_classify=False, use_doc_unwarping=False,
+                                     use_textline_orientation=False, enable_mkldnn=False)
+        res = _MODELS[rec].predict(cv2.cvtColor(small, cv2.COLOR_GRAY2BGR))[0]
     lines = []
     for poly, text, score in zip(res["rec_polys"], res["rec_texts"], res["rec_scores"]):
         if text.strip():
@@ -312,14 +337,15 @@ def run_trocr(gray, line):
     from PIL import Image
     from transformers import TrOCRProcessor, VisionEncoderDecoderModel
     name = "microsoft/trocr-small-handwritten"
-    if name not in _MODELS:
-        _MODELS[name] = (TrOCRProcessor.from_pretrained(name), VisionEncoderDecoderModel.from_pretrained(name).eval())
-    proc, model = _MODELS[name]
     x0, y0, x1, y1 = line["box"]
     crop = gray[max(0, y0 - 8):y1 + 8, max(0, x0 - 8):x1 + 8]
-    pixels = proc(images=Image.fromarray(crop).convert("RGB"), return_tensors="pt").pixel_values
-    with torch.no_grad():
-        out = model.generate(pixels, max_new_tokens=48, output_scores=True, return_dict_in_generate=True)
+    with using_model(name):
+        if name not in _MODELS:
+            _MODELS[name] = (TrOCRProcessor.from_pretrained(name), VisionEncoderDecoderModel.from_pretrained(name).eval())
+        proc, model = _MODELS[name]
+        pixels = proc(images=Image.fromarray(crop).convert("RGB"), return_tensors="pt").pixel_values
+        with torch.no_grad():
+            out = model.generate(pixels, max_new_tokens=48, output_scores=True, return_dict_in_generate=True)
     text = proc.batch_decode(out.sequences, skip_special_tokens=True)[0].strip()
     probs = [torch.softmax(s, -1).max().item() for s in out.scores]
     return text, 100 * float(np.mean(probs)) if probs else 0.0
@@ -331,6 +357,33 @@ def page_conf(lines):
         return 0.0
     w = np.array([max(1, len(ln["text"])) for ln in lines], dtype=float)
     return float(np.average([ln["conf"] for ln in lines], weights=w))
+
+
+def writing_mask(bw, max_side=1600):
+    """The page's writing as a yes/no picture (made smaller, for speed): dark ink without table rulings, frames
+    and specks. Returns (mask, scale)."""
+    s = min(1.0, max_side / max(bw.shape))
+    small = cv2.resize(bw, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else bw
+    ink = (small < 128).astype(np.uint8)
+    h, w = ink.shape
+    rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 20), 1)))
+    rules |= cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, h // 20))))
+    ink[rules > 0] = 0
+    return cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)) > 0, s
+
+
+def coverage(lines, bw):
+    """Share of the page's writing (0-1) inside the boxes of the lines a reader found. A reader can be sure of
+    the few lines it read and still skip most of the page, e.g. a table it took for a picture (~20 ms)."""
+    ink, s = writing_mask(bw)
+    total = int(ink.sum())
+    if not total:
+        return 1.0
+    inside = np.zeros_like(ink)
+    for ln in lines:
+        x0, y0, x1, y1 = (int(v * s) for v in ln["box"])
+        inside[max(0, y0 - 4):y1 + 4, max(0, x0 - 4):x1 + 4] = True
+    return float((ink & inside).sum() / total)
 
 
 def sort_lines(lines):
@@ -385,12 +438,12 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
         # writing the page is an empty sheet: skip the rest (Tesseract would read specks as letters, and the local AI
         # would spend ~40 s on nothing). If it finds a title, a signature or a page number, read the page in full.
         timings["clean + straighten"] = time.time() - t
-        t = time.time()
+        t, w = time.time(), waited()
         try:
             found = run_paddle(prep["gray"], "eng" if lang == "auto" else lang)
         except Exception:  # noqa: BLE001  can't check here: read the page the normal way
             found = None
-        timings["PaddleOCR"] = time.time() - t
+        timings["PaddleOCR"] = time.time() - t - (waited() - w)
         if found == []:
             return {"mode": mode, "ocr_language": "-", "lines": [], "ai_read": False, "text": "", "confidence": 0.0,
                     "words": 0, "blank": True, "quality": {"ink": round(prep["ink"], 4)},
@@ -408,34 +461,39 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
     if lang == "auto":
         lang = OSD_SCRIPT_TO_LANG.get(prep["script"], "eng") if prep["script"] else "eng"
 
-    lines = []
+    lines, cover, outcome, paddle_cover = [], 1.0, None, None
     if mode == "Auto" and learner and learner.skip_tesseract(quality):
         steps.append("router skipped Tesseract (learned: pages this messy need PaddleOCR)")
     elif mode in ("Auto", "Tesseract"):
         t = time.time()
         lines = run_tesseract(prep["bw"], lang)
+        cover = coverage(lines, prep["bw"])
         timings["Tesseract"] = time.time() - t
-        steps.append(f"Tesseract {page_conf(lines):.0f}%")
-        if learner:
-            learner.record_ocr(quality, page_conf(lines))
-    if mode == "PaddleOCR" or (mode == "Auto" and page_conf(lines) < TESSERACT_GOOD_ENOUGH):
-        t = time.time()
+        steps.append(f"Tesseract {page_conf(lines):.0f}%" +
+                     (f", but its lines cover only {cover:.0%} of the writing" if lines and cover < MIN_COVER else ""))
+        outcome = (quality, page_conf(lines), cover >= MIN_COVER)  # for the router; recorded by process_page
+    tesseract_ok = page_conf(lines) >= TESSERACT_GOOD_ENOUGH and cover >= MIN_COVER
+    if mode == "PaddleOCR" or (mode == "Auto" and not tesseract_ok):
+        t, w = time.time(), waited()
         try:
             paddle = run_paddle(prep["gray"], lang)
         except Exception as e:  # noqa: BLE001  an AI reader failing must never break the page
             paddle = None
             steps.append(f"PaddleOCR could not run here ({type(e).__name__}), kept Tesseract's reading")
-        timings["PaddleOCR"] = timings.get("PaddleOCR", 0) + time.time() - t
+        timings["PaddleOCR"] = timings.get("PaddleOCR", 0) + time.time() - t - (waited() - w)
         if paddle is not None:
+            paddle_cover = coverage(paddle, prep["bw"])
             steps.append(f"PaddleOCR {page_conf(paddle):.0f}%")
-            if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines):
+            # PaddleOCR wins when it is surer, or when Tesseract left writing out that PaddleOCR (sure enough) read
+            if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines) or (
+                    cover < MIN_COVER and page_conf(paddle) >= REVIEW_BELOW and paddle_cover > cover + 0.1):
                 lines = paddle
     if mode == "Auto" and lang == "eng" and lines and lines[0]["source"] == "PaddleOCR":
         weak = [ln for ln in lines if ln["conf"] < 100 * PADDLE_LINE_GOOD]
         if weak and not trocr_available():
             steps.append(f"{len(weak)} unsure line(s) kept as PaddleOCR read them (handwriting model not installed here)")
         elif weak:
-            t = time.time()
+            t, w = time.time(), waited()
             better = 0
             try:
                 for ln in weak:
@@ -446,10 +504,15 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
                 steps.append(f"TrOCR re-read {len(weak)} weak line(s), improved {better}")
             except Exception as e:  # noqa: BLE001
                 steps.append(f"handwriting model could not run here ({type(e).__name__}), kept PaddleOCR's reading")
-            timings["TrOCR"] = time.time() - t
+            timings["TrOCR"] = time.time() - t - (waited() - w)
 
     lines = sort_lines(lines)
     conf = page_conf(lines)
+    if lines and lines[0]["source"] == "Tesseract" and cover < MIN_COVER and (
+            paddle_cover is None or paddle_cover > cover + 0.1):
+        # writing was left unread (or nothing could check it): the page must not look sure
+        conf = min(conf, 100 * cover)
+        steps.append(f"only {cover:.0%} of the writing was read: check by hand")
     ai_read = False
     if ai_reread and conf < REVIEW_BELOW:
         import local_ai
@@ -471,7 +534,8 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
             "text": lines_text(lines), "confidence": round(conf, 1),
             "words": sum(len(ln["text"].split()) for ln in lines), "steps": steps, "quality": quality,
             "tilt_fixed_deg": round(prep["tilt"], 2), "turned_deg": prep["turn"],
-            "timings": {k: round(v, 2) for k, v in timings.items()}, "_cleaned_png": png_bytes(prep["bw"])}
+            "timings": {k: round(v, 2) for k, v in timings.items()}, "_cleaned_png": png_bytes(prep["bw"]),
+            "_router_outcome": outcome}
 
 
 # ------------------------------------------------------------------ 5. LANGUAGE
@@ -540,9 +604,10 @@ def final_segments(result):
 
 # ------------------------------------------------------------------ the whole chain for one page
 
-def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, learner=None):
-    """Run the whole chain on one page. learner (learning.Learner) adds everything learned so far."""
-    t0 = time.time()
+def start_page(page, number, ocr_lang="auto", learner=None):
+    """First part of a page: everything that uses the PDF library, which is not safe to use from several threads
+    at once. Measures and sorts the page, reads its text and tables, and draws the picture for OCR.
+    Returns (result so far, OCR job or None)."""
     signals, tables = measure(page)
     page_type, reason = learner.sort(signals) if learner else sort_page(signals)
     result = {"page": number, "type": page_type, "reason": reason, "signals": signals,
@@ -556,35 +621,46 @@ def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, le
         result["tables"] = extract_tables(tables)
 
     garbled = signals["garbled_share"] > 0.05
-    if page_type in ("scanned", "mixed") or garbled:
-        if garbled:
-            result["reason"] += f"; but {signals['garbled_share']:.0%} of Indian-script words are garbled -> OCR"
-            if ocr_lang == "auto":
-                text = page.get_text()
-                ocr_lang = "tam" if sum(script_of(c) == "Tamil" for c in text) > \
-                    sum(script_of(c) == "Devanagari" for c in text) else "hin"
-        result["ocr"] = ocr_page(page, mode, ocr_lang, ai_reread, learner)
-        result["route"].append("OpenCV clean-up → " + " → ".join(result["ocr"]["steps"]))
+    if not (page_type in ("scanned", "mixed") or garbled):
+        return result, None
+    if garbled:
+        result["reason"] += f"; but {signals['garbled_share']:.0%} of Indian-script words are garbled -> OCR"
+        if ocr_lang == "auto":
+            text = page.get_text()
+            ocr_lang = "tam" if sum(script_of(c) == "Tamil" for c in text) > \
+                sum(script_of(c) == "Devanagari" for c in text) else "hin"
+    return result, {"image": page_image(page), "lang": ocr_lang}
+
+
+def finish_page(result, ocr=None, learner=None):
+    """Last part of a page, after OCR: what the router learns, word fixes, blank sheets and photos, flags,
+    final text and languages."""
+    page_type = result["type"]
+    if ocr is not None:
+        result["ocr"] = ocr
+        result["route"].append("OpenCV clean-up → " + " → ".join(ocr["steps"]))
         if learner:
+            if ocr.get("_router_outcome"):
+                learner.record_ocr(*ocr["_router_outcome"])
             fixed = 0
-            for ln in result["ocr"]["lines"]:
+            for ln in ocr["lines"]:
                 ln["text"], n = learner.fix_text(ln["text"])
                 fixed += n
             if fixed:
-                result["ocr"]["text"] = lines_text(result["ocr"]["lines"])
+                ocr["text"] = lines_text(ocr["lines"])
                 result["route"].append(f"{fixed} learned word fix(es) applied")
-        if result["ocr"].get("blank"):  # a scanned empty sheet
+        if ocr.get("blank"):  # a scanned empty sheet
             page_type = result["type"] = "blank"
-            result["reason"] = (f"a scanned page with almost no ink ({result['ocr']['quality']['ink']:.2%}) and no "
+            result["reason"] = (f"a scanned page with almost no ink ({ocr['quality']['ink']:.2%}) and no "
                                 "writing PaddleOCR could find: an empty sheet")
         # A full-page picture with hardly any words is a photo/graphic, not a scanned document
-        elif page_type == "scanned" and result["ocr"]["words"] < 15:
+        elif page_type == "scanned" and ocr["words"] < 15:
             page_type = result["type"] = "image"
-            result["reason"] = (f"full-page picture, but OCR found only {result['ocr']['words']} words "
+            result["reason"] = (f"full-page picture, but OCR found only {ocr['words']} words "
                                 "-> a photo/graphic, not a scanned document")
-        if result["ocr"]["confidence"] < REVIEW_BELOW and page_type != "blank":
-            result["flags"].append(f"low OCR confidence ({result['ocr']['confidence']:.0f}%) - check by hand")
-        if result["ocr"].get("ai_read"):
+        if ocr["confidence"] < REVIEW_BELOW and page_type != "blank":
+            result["flags"].append(f"low OCR confidence ({ocr['confidence']:.0f}%) - check by hand")
+        if ocr.get("ai_read"):
             result["flags"].append("the OCR readers were unsure, so the local AI read this page; it gives no "
                                    "confidence score - check important values by hand")
 
@@ -593,8 +669,61 @@ def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, le
     result["segments"] = final_segments(result)
     result["final_text"] = "\n".join(s["text"] for s in result["segments"])
     result["languages"] = page_languages(result["segments"])
+    return result
+
+
+def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, learner=None):
+    """Run the whole chain on one page. learner (learning.Learner) adds everything learned so far."""
+    t0 = time.time()
+    result, job = start_page(page, number, ocr_lang, learner)
+    ocr = ocr_page(job["image"], mode, job["lang"], ai_reread, learner) if job else None
+    result = finish_page(result, ocr, learner)
     result["seconds"] = round(time.time() - t0, 2)
     return result
+
+
+def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=None, workers=1, progress=None):
+    """The whole chain on many pages; results come back in page order. With workers > 1, up to that many pages
+    are read (OCR) at the same time, each in its own thread. This thread does everything that uses the PDF
+    library or learns, and keeps at most 2 x workers page pictures waiting, so memory stays flat however long
+    the document is. progress(done, total) is called from this thread after every page."""
+    n = len(pages)
+    if workers <= 1:
+        results = []
+        for i, page in enumerate(pages):
+            results.append(process_page(page, i + 1, mode, ocr_lang, ai_reread, learner))
+            if progress:
+                progress(i + 1, n)
+        return results
+
+    results, pending = [None] * n, {}
+
+    def read(job):  # in a worker thread: only the OCR ladder, which never touches the PDF
+        t, w = time.time(), waited()
+        ocr = ocr_page(job["image"], mode, job["lang"], ai_reread, learner)
+        return ocr, time.time() - t - (waited() - w)  # waiting for a shared reader is not time spent on this page
+
+    def finish(i, result, ocr, seconds):
+        t = time.time()
+        results[i] = finish_page(result, ocr, learner)
+        results[i]["seconds"] = round(seconds + time.time() - t, 2)
+        if progress:
+            progress(n - results.count(None), n)
+
+    with ThreadPoolExecutor(workers) as pool:
+        for i, page in enumerate(pages):
+            t = time.time()
+            result, job = start_page(page, i + 1, ocr_lang, learner)
+            if job is None:
+                finish(i, result, None, time.time() - t)
+            else:
+                pending[pool.submit(read, job)] = (i, result, time.time() - t)
+            while len(pending) >= 2 * workers or (pending and i == n - 1):
+                for f in wait(pending, return_when=FIRST_COMPLETED)[0]:
+                    j, started, spent = pending.pop(f)
+                    ocr, seconds = f.result()
+                    finish(j, started, ocr, spent + seconds)
+    return results
 
 
 def to_json_ready(results):

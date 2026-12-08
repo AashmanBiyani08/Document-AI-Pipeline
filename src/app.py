@@ -186,12 +186,14 @@ if run or st.session_state.pop("run_now", False):
         pages = list(doc)[:MAX_PAGES] if MAX_PAGES else list(doc)
         if len(pages) < len(doc):
             note = f"Only the first {len(pages)} of {len(doc)} pages were processed (online demo limit)."
-        bar = st.progress(0.0, text="Starting...")
-        results = []
-        for i, page in enumerate(pages, 1):
-            bar.progress((i - 1) / len(pages), text=f"Page {i} of {len(pages)}: sorting, extracting, reading...")
-            results.append(P.process_page(page, i, mode, ocr_lang, ai_reread, learner=learner))
+        bar = st.progress(0.0, text=f"Reading {len(pages)} page(s): sorting, extracting, reading...")
+        # on a computer 4 pages are read at the same time (threads); the online demo has too little memory for it
+        results = P.process_pages(pages, mode, ocr_lang, ai_reread, learner, workers=1 if PUBLIC else P.READ_WORKERS,
+                                  progress=lambda done, total: bar.progress(
+                                      done / total, text=f"{done} of {total} pages done: sorting, extracting, reading..."))
         bar.empty()
+        for r in results:  # the whole document, start to end (pages read at the same time overlap)
+            r["run_seconds"] = round(time.time() - t0, 1)
         learner.cache_put(ckey, results)
         learner.log(name, results, settings)
     st.session_state["run_id"] = st.session_state.get("run_id", 0) + 1
@@ -200,6 +202,11 @@ if run or st.session_state.pop("run_now", False):
         store.pop(next(iter(store)))
     st.session_state.pop("summary", None)
     st.session_state.pop("ai_summary", None)
+
+def run_time(results):
+    """How long the whole document took (older saved results only have each page's own time)."""
+    return results[0].get("run_seconds") or sum(r["seconds"] for r in results) if results else 0.0
+
 
 entry = store.get(run_key)
 st.subheader(name)
@@ -220,7 +227,7 @@ if entry.get("note"):
     st.warning(entry["note"])
 if entry["cached"]:
     st.success(f"⚡ Loaded in {entry['wall']:.2f} s - this exact file was processed before with the same settings "
-               f"(first run took {sum(r['seconds'] for r in results):.1f} s).")
+               f"(first run took {run_time(results):.1f} s).")
 is_sample = (name, 1) in key
 rows = []
 for r in results:
@@ -242,7 +249,9 @@ else:
     m[1].metric("Tables found", sum(len(r["tables"]) for r in results))
 m[2].metric("Languages", lang_label(sorted({c for r in results for c in r["languages"]})))
 m[3].metric("Need review", sum(bool(r["flags"]) and r["type"] != "blank" for r in results))
-m[4].metric("Processing time", f"{sum(r['seconds'] for r in results):.1f} s")
+m[4].metric("Processing time", f"{run_time(results):.1f} s",
+            help="From start to end. On a computer 4 pages are read at the same time, so the pages' own times "
+                 "(in the table) add up to more than this.")
 st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 st.download_button("⬇ Download results (JSON)", json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=2),
                    file_name=Path(name).stem + "_results.json", mime="application/json")

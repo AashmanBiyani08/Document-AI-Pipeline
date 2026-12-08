@@ -13,12 +13,14 @@ Project plan (goals, timeline, targets): `Plan.docx` · Every decision, with the
 ```
 PDF / image ─▶ 1 Intake ─▶ 2 Sort page ─┬─ text / table ─▶ read text + tables straight from the PDF (exact, instant)
                                         ├─ scanned / photo / garbled ─▶ OpenCV clean-up ─▶ OCR ladder:
-                                        │      Tesseract ─(unsure)─▶ PaddleOCR ─(unsure lines)─▶ TrOCR handwriting
+                                        │      Tesseract ─(unsure, or part of the page unread)─▶ PaddleOCR
+                                        │      ─(unsure lines)─▶ TrOCR handwriting
                                         │      ─(optional)─▶ local AI re-reads the page ─▶ flag for a person
                                         └─ mixed ─▶ both
             ─▶ final text per page (each line tagged with its source) ─▶ language ─▶ JSON / summary
             ─▶ translate (optional, local AI: skip same-language text, reuse saved translations, check every number)
 Learning: corrections → word fixes + retrained sorter · OCR outcomes → router that skips Tesseract on hard pages
+Speed: on a computer 4 pages are read (OCR) at the same time, in threads; PDF work and learning stay in one thread
 ```
 
 ## Folders

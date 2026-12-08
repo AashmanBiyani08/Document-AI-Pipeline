@@ -181,11 +181,12 @@ class Learner:
         return self.sorter_info
 
     # ------------------------------------------------------------------ 4. OCR router
-    def record_ocr(self, quality, tesseract_conf):
+    def record_ocr(self, quality, tesseract_conf, covered=True):
+        """covered: Tesseract's lines covered enough of the page's writing (P.MIN_COVER)."""
         if self.readonly:
             return
         _append_jsonl(DATA / "ocr_outcomes.jsonl", [{"quality": quality, "tesseract_conf": round(tesseract_conf, 1),
-                                                      "time": time.strftime("%Y-%m-%d %H:%M:%S")}])
+                                                      "covered": covered, "time": time.strftime("%Y-%m-%d %H:%M:%S")}])
         self.train_router()
 
     def train_router(self):
@@ -194,13 +195,14 @@ class Learner:
         from sklearn.preprocessing import StandardScaler
         rows = {}
         for r in _read_jsonl(DATA / "ocr_outcomes.jsonl"):  # the same page seen twice counts once
-            rows[tuple(round(v, 3) for v in _router_vec(r["quality"]))] = r["tesseract_conf"] >= P.TESSERACT_GOOD_ENOUGH
+            rows[tuple(round(v, 3) for v in _router_vec(r["quality"]))] = \
+                r["tesseract_conf"] >= P.TESSERACT_GOOD_ENOUGH and r.get("covered", True)
         X, y = np.array(list(rows.keys())), np.array(list(rows.values()))
-        self.router, self.router_info = None, {"examples": len(y), "active": False,
-                                              "tesseract_ok": int(y.sum()) if len(y) else 0}
+        router, info = None, {"examples": len(y), "active": False, "tesseract_ok": int(y.sum()) if len(y) else 0}
         if len(y) >= 10 and 0 < y.sum() < len(y):
-            self.router = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced")).fit(X, y)
-            self.router_info["active"] = True
+            router = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced")).fit(X, y)
+            info["active"] = True
+        self.router, self.router_info = router, info  # swapped in one go: reading threads may be using the router
         return self.router_info
 
     def skip_tesseract(self, quality):

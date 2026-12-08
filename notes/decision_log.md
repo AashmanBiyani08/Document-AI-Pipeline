@@ -472,3 +472,17 @@ app uses 4 workers on a computer and 1 in the online demo (little memory); `batc
 | Peak memory | 2.7-3.9 GB | 3.1 GB | 3.1 GB (threads add none) |
 
 In the app (same file, including ~12 s to load the readers): 183 s -> **131 s**, 50/50 sorted right, none to review. The app's "Processing time" is now the real time from start to end; before, it added up the pages' own times, which overlap when 4 pages are read at once (that sum came to 506 s). Time a page spends waiting for its turn with PaddleOCR or TrOCR no longer counts as time spent on that page.
+
+## 2026-12-08 - Sharing the full app from the laptop (`share.sh`)
+
+**Question.** People should be able to use every feature, not only what the online demo has. The online demo can't
+run the local AI (the free host has too little memory), and "localhost" links only work on the laptop itself.
+
+**Decision: keep both.** The online demo stays (always on, fewer features). For everything, `./share.sh` runs the app
+in a *shared mode* and opens a free Cloudflare quick tunnel to it (`cloudflared`, no account): a link like
+`https://<random-words>.trycloudflare.com` plus an access code. Shared mode = every feature, but read-only for
+visitors: no cache, history, corrections or saved translations of their files, the owner's learned word fixes are
+hidden, and learning stays as it is (`SHARED_DEMO=1`). Tested: wrong code refused, right code opens the app, a
+scanned sample read and sorted right, translation ready, and nothing in `data/` changed; the link opened from the
+internet. Limits: only while the laptop is on and the script runs; a new link each time (a fixed one would need a
+Cloudflare account and a domain name); visitors share the laptop's speed.

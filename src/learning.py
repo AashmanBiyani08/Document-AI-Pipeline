@@ -42,6 +42,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # ONLINE DEMO MODE (the hosted app; Streamlit Community Cloud runs apps from /mount/src/...):
 # nothing a visitor uploads is stored, and visitors cannot teach the system (one person can't change results for others)
 PUBLIC = os.environ.get("PUBLIC_DEMO") == "1" or str(ROOT).startswith("/mount/src")
+SHARED = os.environ.get("SHARED_DEMO") == "1"  # shared from this computer through a link (share.sh): every feature,
+                                              # but visitors change nothing and nothing of theirs is kept
 DATA = Path(tempfile.gettempdir()) / "document-ai-pipeline-data" if PUBLIC else ROOT / "data"
 SAMPLES = ROOT / "samples"
 PUNCT = ".,;:!?()[]{}\"'“”‘’|"
@@ -74,7 +76,7 @@ class Learner:
     def __init__(self):
         DATA.mkdir(exist_ok=True)
         (DATA / "cache").mkdir(exist_ok=True)
-        self.readonly = PUBLIC   # online demo: read what was learned, never write
+        self.readonly = PUBLIC or SHARED   # online demo / shared link: read what was learned, never write
         self.exploring = False  # practice mode: always try Tesseract, so the router keeps learning
         self.fixes = json.loads((DATA / "word_fixes.json").read_text()) if (DATA / "word_fixes.json").exists() else {}
         self.sorter, self.sorter_info = None, {}

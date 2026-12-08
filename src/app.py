@@ -15,12 +15,25 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SRC = Path(__file__).resolve().parent
+# Streamlit Community Cloud puts the new files in place after a push but keeps the modules it had already imported, so
+# a new app.py could run with an old learning.py (ImportError). If one of our files changed since it was imported:
+# import them all again, and empty the caches (models and results made by the old code).
+OWN = ("pipeline", "local_ai", "summary", "learning", "translate")
+CODE_STAMP = tuple((SRC / f"{name}.py").stat().st_mtime for name in OWN)
+if "pipeline" in sys.modules and getattr(sys.modules["pipeline"], "CODE_STAMP", None) != CODE_STAMP:
+    for name in OWN:
+        sys.modules.pop(name, None)
+    st.cache_data.clear()
+    st.cache_resource.clear()
+sys.path.insert(0, str(SRC))
 import local_ai as LAI  # noqa: E402
 import pipeline as P  # noqa: E402
 import summary as S  # noqa: E402
 import translate as T  # noqa: E402
 from learning import PUBLIC, SHARED, Learner  # noqa: E402
+
+P.CODE_STAMP = CODE_STAMP  # the version of our files this process now runs (compared on the next run)
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_PAGES = int(os.environ.get("MAX_PAGES", "10" if PUBLIC else "0"))  # 0 = no limit

@@ -25,6 +25,12 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_PAGES = int(os.environ.get("MAX_PAGES", "10" if PUBLIC else "0"))  # 0 = no limit
 SAMPLES = ROOT / "samples"
 TYPES = ["text", "table", "scanned", "mixed", "image", "blank"]
+# the test samples, plus the 50-page bundle (src/make_bundle.py) for trying a big upload
+SAMPLE_FILES = {p.name: p for p in sorted(SAMPLES.glob("sample_*"))}
+SAMPLE_FILES.update({p.name: p for p in sorted((SAMPLES / "big").glob("*.pdf"))})
+BUNDLE_NOTE = ("50 pages of every kind in one file: text, tables, scans and photocopies (clean to poor), a phone "
+               "photo, handwriting, blank and sideways pages, 7 languages. Shows how the pipeline copes with a big "
+               "upload; takes about 3 minutes." + (f" Online, only its first {MAX_PAGES} pages are read." if MAX_PAGES else ""))
 TYPE_ICON = {"text": "📝", "table": "📊", "scanned": "🖨️", "mixed": "🧩", "blank": "⬜", "image": "🖼️"}
 LANG_NAME = {"en": "English", "hi": "Hindi", "ta": "Tamil", "zh": "Chinese", "fr": "French", "es": "Spanish",
              "de": "German", "-": "-"}
@@ -46,16 +52,20 @@ def get_translator():
 
 @st.cache_data
 def answer_key():
+    """Page types of the test samples (samples/labels.csv) and of the 50-page bundle (samples/big/labels.csv)."""
     key, notes, pages = {}, {}, {}
-    with open(SAMPLES / "labels.csv", encoding="utf-8") as f:
-        for r in csv.DictReader(f):
-            key[(r["file"], int(r["page"]))] = r["page_type"]
-            notes.setdefault(r["file"], r["notes"])
-            pages[r["file"]] = pages.get(r["file"], 0) + 1
+    for path in (SAMPLES / "labels.csv", SAMPLES / "big" / "labels.csv"):
+        if not path.exists():
+            continue
+        with open(path, encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                key[(r["file"], int(r["page"]))] = r["page_type"]
+                notes.setdefault(r["file"], r.get("notes") or BUNDLE_NOTE)
+                pages[r["file"]] = pages.get(r["file"], 0) + 1
     return key, notes, pages
 
 
-@st.cache_data
+@st.cache_data(max_entries=200)  # page pictures for the screen; capped so many big uploads can't fill the memory
 def render(data: bytes, name: str, number: int, dpi=110):
     return P.open_document(data, name)[number - 1].get_pixmap(dpi=dpi).tobytes("png")
 
@@ -91,7 +101,7 @@ if PUBLIC:
 with st.sidebar:
     st.header("1. Your document")
     up = st.file_uploader("Upload a PDF, a scan or a phone photo", type=["pdf", "png", "jpg", "jpeg", "tif", "tiff"])
-    files = sorted(p.name for p in SAMPLES.glob("sample_*"))
+    files = list(SAMPLE_FILES)
     with st.expander("No file at hand? Try a test sample"):
         pick = st.selectbox("Test sample", ["-"] + files, label_visibility="collapsed",
                             format_func=lambda f: "Choose a sample..." if f == "-" else f"{f}  ({page_counts.get(f, 1)} p)")
@@ -100,7 +110,7 @@ with st.sidebar:
     if up:
         name, data = up.name, up.getvalue()
     elif pick != "-":
-        name, data = pick, (SAMPLES / pick).read_bytes()
+        name, data = pick, SAMPLE_FILES[pick].read_bytes()
     else:
         name, data = None, b""
 
@@ -186,6 +196,8 @@ if run or st.session_state.pop("run_now", False):
         learner.log(name, results, settings)
     st.session_state["run_id"] = st.session_state.get("run_id", 0) + 1
     store[run_key] = {"results": results, "cached": from_cache, "wall": time.time() - t0, "note": note}
+    while len(store) > 5:  # keep the last 5 runs: a long session with many big uploads must not fill the memory
+        store.pop(next(iter(store)))
     st.session_state.pop("summary", None)
     st.session_state.pop("ai_summary", None)
 
@@ -316,75 +328,95 @@ if tr_pages:
 # ----------------------------------------------------------------- page by page
 st.divider()
 st.subheader("📄 Page by page")
-tabs = st.tabs([f"{TYPE_ICON.get(r['type'], '')} Page {r['page']}" for r in results])
-for tab, r in zip(tabs, results):
-    with tab:
-        left, right = st.columns([1, 1.3])
-        with left:
-            st.image(render(data, name, r["page"]), caption="Original page", width="stretch")
-            if r["ocr"] and r["ocr"].get("_cleaned_png"):
-                with st.expander("What the OCR saw (after OpenCV clean-up)"):
-                    st.image(r["ocr"]["_cleaned_png"], width="stretch")
-        with right:
-            st.markdown(f"### {TYPE_ICON.get(r['type'], '')} Sorted as **{r['type']}**")
-            st.markdown(f"**Why:** {r['reason']}")
-            sg = r["signals"]
-            st.caption(f"Signals → chars: {sg['chars']} · image cover: {sg['image_cover']:.0%} · table grids: "
-                       f"{sg['tables']} · garbled words: {sg['garbled_share']:.0%}")
-            st.markdown("**Route:** " + (" → ".join(r["route"]) or "nothing to extract"))
-            for flag in r["flags"]:
-                st.warning(flag)
-            if r["ocr"]:
-                o = r["ocr"]
-                c = st.columns(2) + st.columns(2)
-                c[0].metric("OCR confidence", f"{o['confidence']:.0f}%")
-                c[1].metric("Read as", o["ocr_language"])
-                c[2].metric("Tilt fixed", f"{o['tilt_fixed_deg']:+.1f}°")
-                c[3].metric("Turned upright", f"{o['turned_deg']}°")
-                st.caption("Time: " + " · ".join(f"{k} {v} s" for k, v in o["timings"].items()))
 
-            st.markdown("#### ✅ Final text")
-            if r["segments"]:
-                counts = pd.Series([sgm["source"] for sgm in r["segments"]]).value_counts()
-                st.caption("Lines from: " + " · ".join(f"{src} {n}" for src, n in counts.items()))
-                st.code(r["final_text"], language=None, wrap_lines=True, height=min(420, 60 + 22 * len(r["segments"])))
-                with st.expander("Line by line: where each line came from + confidence"):
-                    st.dataframe(pd.DataFrame([{"Source": sgm["source"], "Confidence": f"{sgm['conf']:.0f}%",
-                                                "Text": sgm["text"]} for sgm in r["segments"]]),
-                                 hide_index=True, width="stretch")
+
+def show_page(r):
+    """Everything about one page: picture, how it was sorted and read, final text, translation, tables, teaching."""
+    left, right = st.columns([1, 1.3])
+    with left:
+        st.image(render(data, name, r["page"]), caption="Original page", width="stretch")
+        if r["ocr"] and r["ocr"].get("_cleaned_png"):
+            with st.expander("What the OCR saw (after OpenCV clean-up)"):
+                st.image(r["ocr"]["_cleaned_png"], width="stretch")
+    with right:
+        st.markdown(f"### {TYPE_ICON.get(r['type'], '')} Sorted as **{r['type']}**")
+        st.markdown(f"**Why:** {r['reason']}")
+        sg = r["signals"]
+        st.caption(f"Signals → chars: {sg['chars']} · image cover: {sg['image_cover']:.0%} · table grids: "
+                   f"{sg['tables']} · garbled words: {sg['garbled_share']:.0%}")
+        st.markdown("**Route:** " + (" → ".join(r["route"]) or "nothing to extract"))
+        for flag in r["flags"]:
+            st.warning(flag)
+        if r["ocr"]:
+            o = r["ocr"]
+            c = st.columns(2) + st.columns(2)
+            c[0].metric("OCR confidence", f"{o['confidence']:.0f}%")
+            c[1].metric("Read as", o["ocr_language"])
+            c[2].metric("Tilt fixed", f"{o['tilt_fixed_deg']:+.1f}°")
+            c[3].metric("Turned upright", f"{o['turned_deg']}°")
+            st.caption("Time: " + " · ".join(f"{k} {v} s" for k, v in o["timings"].items()))
+
+        st.markdown("#### ✅ Final text")
+        if r["segments"]:
+            counts = pd.Series([sgm["source"] for sgm in r["segments"]]).value_counts()
+            st.caption("Lines from: " + " · ".join(f"{src} {n}" for src, n in counts.items()))
+            st.code(r["final_text"], language=None, wrap_lines=True, height=min(420, 60 + 22 * len(r["segments"])))
+            with st.expander("Line by line: where each line came from + confidence"):
+                st.dataframe(pd.DataFrame([{"Source": sgm["source"], "Confidence": f"{sgm['conf']:.0f}%",
+                                            "Text": sgm["text"]} for sgm in r["segments"]]),
+                             hide_index=True, width="stretch")
+        else:
+            st.caption("No text on this page.")
+
+        tr_page = tr_pages.get(r["page"]) if tr_pages else None
+        if tr_page:
+            st.markdown(f"#### 🌐 Translation into {T.name(tr_page['to'])}")
+            if tr_page["text"].strip():
+                st.code(tr_page["text"], language=None, wrap_lines=True,
+                        height=min(420, 60 + 22 * max(1, len(tr_page["parts"]))))
             else:
-                st.caption("No text on this page.")
+                st.caption("Nothing to translate on this page.")
+            for fl in tr_page["flags"]:
+                st.warning(fl)
+            with st.expander("Side by side: each part, original → translation"):
+                st.dataframe(pd.DataFrame([{"Original": p_["text"], T.name(tr_page["to"]): p_["translation"],
+                                            "How": p_["how"] + (" ⚠️" if p_.get("flag") else "")}
+                                           for p_ in tr_page["parts"]]), hide_index=True, width="stretch")
 
-            tr_page = tr_pages.get(r["page"]) if tr_pages else None
-            if tr_page:
-                st.markdown(f"#### 🌐 Translation into {T.name(tr_page['to'])}")
-                if tr_page["text"].strip():
-                    st.code(tr_page["text"], language=None, wrap_lines=True,
-                            height=min(420, 60 + 22 * max(1, len(tr_page["parts"]))))
-                else:
-                    st.caption("Nothing to translate on this page.")
-                for fl in tr_page["flags"]:
-                    st.warning(fl)
-                with st.expander("Side by side: each part, original → translation"):
-                    st.dataframe(pd.DataFrame([{"Original": p_["text"], T.name(tr_page["to"]): p_["translation"],
-                                                "How": p_["how"] + (" ⚠️" if p_.get("flag") else "")}
-                                               for p_ in tr_page["parts"]]), hide_index=True, width="stretch")
+        for i, t in enumerate(r["tables"], 1):
+            st.markdown(f"#### 📊 Table {i}")
+            rows_ = t["rows"]
+            df = (pd.DataFrame(rows_[1:], columns=[c_ or f"col{j}" for j, c_ in enumerate(rows_[0])])
+                  if len(rows_) > 1 else pd.DataFrame(rows_))
+            st.dataframe(df, hide_index=True, width="stretch")
 
-            for i, t in enumerate(r["tables"], 1):
-                st.markdown(f"#### 📊 Table {i}")
-                rows_ = t["rows"]
-                df = (pd.DataFrame(rows_[1:], columns=[c_ or f"col{j}" for j, c_ in enumerate(rows_[0])])
-                      if len(rows_) > 1 else pd.DataFrame(rows_))
-                st.dataframe(df, hide_index=True, width="stretch")
+        with st.expander("✏️ Teach the system (correct this page)"):
+            if PUBLIC:
+                st.caption("Switched off in the online demo, so one visitor can't change results for everyone "
+                           "else. It works in the version that runs on your own laptop.")
+            with st.form(f"teach_{run_id}_{r['page']}"):
+                new_type = st.selectbox("Correct page type", TYPES, index=TYPES.index(r["type"]))
+                new_text = st.text_area("Correct text (fix any wrong words)", r["final_text"], height=220)
+                if st.form_submit_button("Save correction", type="primary", disabled=PUBLIC):
+                    for msg in learner.save_feedback(name, r, new_type, new_text):
+                        st.success(msg)
+                    st.caption("Run the pipeline again to see it applied.")
 
-            with st.expander("✏️ Teach the system (correct this page)"):
-                if PUBLIC:
-                    st.caption("Switched off in the online demo, so one visitor can't change results for everyone "
-                               "else. It works in the version that runs on your own laptop.")
-                with st.form(f"teach_{run_id}_{r['page']}"):
-                    new_type = st.selectbox("Correct page type", TYPES, index=TYPES.index(r["type"]))
-                    new_text = st.text_area("Correct text (fix any wrong words)", r["final_text"], height=220)
-                    if st.form_submit_button("Save correction", type="primary", disabled=PUBLIC):
-                        for msg in learner.save_feedback(name, r, new_type, new_text):
-                            st.success(msg)
-                        st.caption("Run the pipeline again to see it applied.")
+
+def page_label(r):
+    return f"{TYPE_ICON.get(r['type'], '')} Page {r['page']}" + (" ⚠️" if r["flags"] and r["type"] != "blank" else "")
+
+
+if len(results) <= 8:  # a short document: one tab per page
+    for tab, r in zip(st.tabs([page_label(r) for r in results]), results):
+        with tab:
+            show_page(r)
+else:  # a long document: show one page at a time (50 tabs would make the screen slow to draw and to use)
+    review = [i for i, r in enumerate(results) if r["flags"] and r["type"] != "blank"]
+    c = st.columns([2, 3])
+    only_review = c[1].toggle(f"Only pages that need a check ({len(review)})", value=False, disabled=not review,
+                              key=f"only_review_{run_id}")
+    shown = review if only_review and review else list(range(len(results)))
+    i = c[0].selectbox("Show page", shown, format_func=lambda i: page_label(results[i]) + f" · {results[i]['type']}",
+                       key=f"page_pick_{run_id}_{only_review}")
+    show_page(results[i])

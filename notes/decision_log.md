@@ -330,3 +330,108 @@ both loaded (9 GB of 16) the laptop lagged, so the app now starts Ollama with on
   grey = coming later.
 - **Before running:** a preview of page 1, the page count, and a Run button in the main area too.
 - **Results:** five boxed headline numbers; shorter button labels; one blue accent colour; a simpler top-right menu.
+
+## 2026-12-08 - Big uploads: a 50-page test file, empty scanned sheets, threads
+
+**Question.** Does the pipeline keep up when a lot of pages arrive at once, and can Python threads make it faster?
+
+**Test file: `samples/big/bundle_50.pdf`** (15 MB, built by `src/make_bundle.py`). All 20 samples, plus 16 of their
+pages printed and scanned again at four qualities (clean office scan, average photocopy, poor copy, old yellowed
+copy), 3 pages fed into the scanner sideways or upside down, and 2 scanned blank sheets, shuffled into one file:
+9 text, 9 table, 27 scanned, 1 mixed, 1 image and 3 blank pages, 7 languages. `samples/big/labels.csv` gives the right
+type of every page, `samples/big/truth/` the right text of 26 scanned pages. It is also in the app's test samples.
+
+**First run** (one page at a time, as the app works; local AI on): 260.6 s for 50 pages (5.2 s a page) plus 21 s to
+load the readers once; memory peak 2.7 GB; 48/50 pages sorted right; OCR 90.5% on average over the 26 answer keys.
+Both wrong pages were the scanned blank sheets: sorted as "image", and they took 50 s and 36 s, because the readers
+found nothing, so the local AI re-read an empty page. All 69 s of local-AI time in the run went to those two pages.
+
+**Fix: an empty scanned sheet is now "blank"** (`pipeline.py` VERSION 1.2). A page of plain paper with less than 0.5%
+dark ink (`BLANK_INK`) may be empty; PaddleOCR then takes one look (its text finder ignores specks and scanner grain)
+and only if it finds no writing is the page called blank: ~2.6 s, no Tesseract, no local AI. Ink alone was not safe:
+a clean scan of a page with only a title, one sentence or a signature has just 0.08-0.35% ink, and a pale photo 0%,
+so a first version that went by ink only (0.2%) would have thrown their text away. Tested on 30 made-up pages and
+the bundle's 2 blank sheets:
+
+| Pages (each at 5 scan qualities) | Result |
+|---|---|
+| Blank sheets (+ the bundle's 2), up to 0.25% "ink" from specks | all 7 blank, ~2.6 s each |
+| Only a title line, one sentence, or a signature | all 15 kept and read (2-7 words) |
+| A pale photo | all 5 kept (sorted as image, as before) |
+| Only a small page number | 2 read, 3 called blank (harmless) |
+
+**After the fix** (same 50 pages, same settings): **164.4 s (3.3 s a page, was 260.6 s)** plus 11.5 s loading the
+readers; 50/50 pages sorted right; OCR accuracy unchanged (90.5%: no page's text changed); no page needs a person any
+more (the 3 blank pages only carry a "blank page - skipped" note). Per page: digital text and table pages ~0.1-0.3 s
+(median; up to 2.7 s when the text layer is garbled and needs OCR), scanned pages 2.7 s median, 5.3 s on average,
+21 s at worst (an old yellowed photocopy). Time grows in a straight line with the number of pages. Memory peaked at
+2.7-3.9 GB (lower when memory is short, e.g. while the local AI is loaded) and does not grow with more pages: in
+the thread test below one program read the 34 scanned pages three times over and stayed at 3.4 GB after the first
+pass. Also for long sessions: the screen now keeps only the last 5 runs in memory and at most 200 page pictures,
+and a document with more than 8 pages gets a page picker (with "only pages that need a check") instead of one tab
+per page, which made 50 pages slow to draw.
+
+**Threads: can several pages be read at the same time?** (measured; not in the app yet.) A thread is one more
+worker inside the same program. Python lets only one thread run Python code at a time (the GIL), so threads help
+only while they wait for something outside Python. The PDF library (PyMuPDF) is not safe across threads, so the
+test keeps all PDF work in the main thread (7 s for the 50 pages) and lets the workers read the 34 pages that need
+OCR. PaddleOCR and TrOCR are shared models, so the workers take turns with them; Tesseract runs as a separate small
+program for every page anyway, so it can run side by side.
+
+| How the 34 scanned pages are read | Time | Faster | Extra memory | Same text as one at a time |
+|---|---|---|---|---|
+| One at a time (the app today) | 155.3 s | - | - | - |
+| 2 threads, one shared PaddleOCR | 108.4 s | 1.43x | none | 34/34 |
+| 4 threads, one shared PaddleOCR | 98.7 s | 1.57x | none | 34/34 |
+| 4 threads, each with its own PaddleOCR | 100.1 s vs 89.4 s for sharing in the same earlier run: 12% slower | - | +1.1 GB | all 32 pages with writing |
+| 2 separate programs (processes), each with its own copy of everything | 108.9 s, incl. ~14 s for each to load its readers | 1.43x | +2.1-2.4 GB each | 34/34 |
+| 3 separate programs | 96.2 s, incl. ~16 s to load | 1.61x | +1.9-2.4 GB each (~6.5 GB) | 34/34 |
+
+Separate programs are the only way to give every worker its own copy that really runs at the same time (each has
+its own Python and its own GIL). On this laptop they buy almost nothing over threads, at a large memory cost:
+3 copies are as fast as 4 threads but need ~6.5 GB more, and the laptop has 16 GB, of which the local AI alone takes
+6 GB while it is loaded. The local AI itself already answers several requests from one copy: translation sends 4
+parts at a time (`OLLAMA_NUM_PARALLEL=4`), ~20% faster than one at a time (all 4 share the one GPU). A second copy
+of the 6 GB model would not fit.
+
+Gains flatten because PaddleOCR (almost half of the reading time) still goes one page at a time: a part that must
+be done one at a time limits the speed-up, however many workers there are. Also, only 4 of the M4's 10 cores are
+fast ones (6 are slower efficiency cores). Giving each thread its own PaddleOCR does not help: PaddleOCR does much
+of its work in Python, so the copies still take turns with the GIL. The first test (before the blank fix) had one
+page that read differently with 4 and 6 threads; most likely a scanned blank sheet, where Tesseract read specks
+close to its 6-second limit, so under load it sometimes ran out of time. After the fix that page never reaches
+Tesseract, and all 34 pages read the same in every run.
+
+**Recommendation (not decided yet):** threads in the reading step only - 4 workers sharing one PaddleOCR, all PDF
+work and all learning in the main thread (the pattern translation already uses). ~1.6x faster on scanned pages, no
+extra memory, same results. Not separate programs on this laptop; they suit a batch server with plenty of memory,
+where each machine or program takes whole files from a queue.
+
+**Training on the 50 pages (practise on one half, test on the other):** only one part learns from running pages:
+the OCR router, a small model that guesses from the page picture (specks, ink, sharpness, contrast) whether
+Tesseract will read it well enough, and skips Tesseract when that chance is below 15%. The readers themselves
+(Tesseract, PaddleOCR, TrOCR) come trained and don't change; the page sorter learns from corrections made on the
+screen, and it already sorted all 50 pages right. The router practised on the 25 odd pages (82 s): 14 -> 22
+examples. The 25 even pages, before and after:
+
+| | before | after |
+|---|---|---|
+| time | 95.8 s | 105.2 s (same route on every page; the gap is the laptop, e.g. p28 21.7 -> 25.8 s) |
+| Tesseract skipped | 0 pages | 0 pages |
+| sorted right / OCR accuracy | 25/25, 90.5% | 25/25, 90.5% |
+
+The router moved the right way: it now gives the four hardest even pages (old yellowed and poor copies) a 25-48%
+chance that Tesseract will do, against 54-78% for clean scans. But none fell below 15%, so it made the same
+choices. That is on purpose: a wrong skip sends a clean page to the slower PaddleOCR. Skipping all four would save
+only 11.5 s of the 105 s (Tesseract's share on them), so on a big file the speed has to come from threads, not
+from this training.
+
+**Found, not fixed yet:**
+- Page 33 (clean scan of the bank statement, sample_05 p2): Tesseract read only the last two table rows and the
+  closing line (28 of 136 words) but was 92% sure of them, so the ladder stopped. A page's confidence says how sure
+  the reader is of what it read, not how much it missed. Idea: compare the words read with the ink on the page, and
+  go on to PaddleOCR when far too few words came out.
+- Page 34 (old yellowed copy of the Hindi + English order form, sample_13): read as English only, so the Hindi words
+  were missed. Its answer key also has broken Hindi letters (it comes from the PDF's own text layer).
+- Pages 48 and 20 score only 61% and 80% on letters, but every word was found: only the reading order differs
+  (two columns; a phone photo).

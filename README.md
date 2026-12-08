@@ -25,6 +25,7 @@ Learning: corrections → word fixes + retrained sorter · OCR outcomes → rout
 | | |
 |---|---|
 | `samples/` | 20 test documents, `labels.csv` (right page types) and `truth/` (right text of scanned pages) |
+| `samples/big/` | `bundle_50.pdf`: one 50-page file with every kind of page (for testing a big upload), with its own `labels.csv` and `truth/` |
 | `src/pipeline.py` | the pipeline: intake, sorting, extraction, OCR ladder, language, final text |
 | `src/learning.py` | everything that learns: word fixes, page sorter, OCR router, cache, history |
 | `src/summary.py` | quick summary without AI (keyword clues, patterns, most-used words) |
@@ -34,7 +35,7 @@ Learning: corrections → word fixes + retrained sorter · OCR outcomes → rout
 | `src/batch.py` | process a whole folder |
 | `src/benchmark.py` | scores each OCR route against the answer keys |
 | `src/check_tools.py` | checks every tool works · `src/test.py` first page measurements |
-| `src/make_samples.py` | rebuilds the samples and answer keys |
+| `src/make_samples.py` | rebuilds the samples and answer keys · `src/make_bundle.py` rebuilds the 50-page bundle |
 | `output/`, `data/` | made by the scripts (not on GitHub; `data/` holds what the system learned) |
 
 ## How to run (VS Code terminal, inside this folder)

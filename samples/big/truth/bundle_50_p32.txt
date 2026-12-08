@@ -1,0 +1,42 @@
+Harvest Lane Wholesale - Price List
+Valid from 1 November 2026. Prices in INR, excluding GST.
+Item
+Code
+Price
+Basmati rice, 5 kg
+RC-05
+640.00
+Toor dal, 1 kg
+DL-01
+168.00
+Sunﬂower oil, 1 L
+OL-01
+155.00
+Sugar, 1 kg
+SG-01
+48.00
+Tea leaves, 500 g
+TE-05
+275.00
+Wheat ﬂour, 10 kg
+WF-10
+430.00
+Turmeric powder, 200 g
+SP-02
+62.00
+Rock salt, 1 kg
+ST-01
+35.00
+Cashews, 250 g
+DF-25
+310.00
+Green cardamom, 50 g
+SP-05
+145.00
+Ghee, 500 ml
+GH-05
+330.00
+Poha, 1 kg
+PH-01
+70.00
+Minimum order INR 5,000. Free delivery within 10 km.

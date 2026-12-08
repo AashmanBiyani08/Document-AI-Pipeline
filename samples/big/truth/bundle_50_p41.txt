@@ -1,0 +1,47 @@
+Sunridge Packaging Co.
+12 Industrial Estate, Phase II, Coimbatore 641021 | GSTIN 33ABCDE0000Z9Z9 (SAMPLE)
+TAX INVOICE No. SRP/2026/0417
+Bill to: Brightwave Logistics
+Date: 14-10-2026   Due: 13-11-2026
+#
+Description
+Qty
+Rate (INR)
+Amount (INR)
+1
+Corrugated boxes 18x12x10
+500
+22.50
+11,250.00
+2
+Stretch wrap roll 500mm
+40
+310.00
+12,400.00
+3
+Pallet, heat-treated pine
+25
+640.00
+16,000.00
+4
+Packing tape, brown, 48mm
+120
+38.00
+4,560.00
+5
+Bubble wrap 1m x 50m
+10
+899.00
+8,990.00
+6
+Edge protector 50x50x1000
+200
+14.75
+2,950.00
+Subtotal
+56,150.00
+GST 18%
+10,107.00
+Total
+66,257.00
+Payment by bank transfer within 30 days. Thank you for your business.

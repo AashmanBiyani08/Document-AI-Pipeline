@@ -58,7 +58,7 @@ def main():
         cached = results is not None
         if not cached:
             doc = P.open_document(data, f.name)
-            results = [P.process_page(page, i, mode, "auto", learner=learner) for i, page in enumerate(doc, 1)]
+            results = P.process_pages(list(doc), mode, "auto", learner=learner, workers=P.READ_WORKERS)
             learner.cache_put(key, results)
             learner.log(f.name, results, settings)
         if translator:

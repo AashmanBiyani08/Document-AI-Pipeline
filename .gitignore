@@ -16,3 +16,6 @@ PHOTO-*.jpg
 .env
 .DS_Store
 .claude/
+
+# real business documents (bilty photos etc.): never committed, never online
+private/

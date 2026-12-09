@@ -5,10 +5,13 @@ batch.py - run the pipeline on a whole folder of documents at once (Phase 1 "bat
     python src/batch.py "path/to/folder"     # your own folder
     python src/batch.py FOLDER --mode Tesseract
     python src/batch.py FOLDER --translate en  # also translate every page (local AI, see translate.py)
+    python src/batch.py FOLDER --mask          # also save a copy of each file with personal data hidden
 
 For every file it saves output/batch/<file>.json (everything extracted) and one overview,
 output/batch/summary.csv, listing page types, languages, pages that need a human check, and time.
-With --translate it also saves output/batch/<file>.<language>.txt and adds the translation to the JSON.
+With --translate it also saves output/batch/<file>.<language>.txt, adds the translation to the JSON, and saves the
+translated document in its original layout as output/batch/<file>.<language>.pdf (step 7, rebuild.py).
+With --mask it also saves a copy with personal data hidden: output/batch/<file>.masked.pdf (mask.py).
 It uses everything learned so far, and files processed before come back from the cache instantly.
 """
 
@@ -22,6 +25,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pipeline as P  # noqa: E402
 import summary as S  # noqa: E402
+import mask as M  # noqa: E402
+import rebuild as RB  # noqa: E402
 import translate as T  # noqa: E402
 from learning import Learner  # noqa: E402
 
@@ -33,6 +38,7 @@ TYPES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 def options():
     ap = argparse.ArgumentParser(description="Run the pipeline on every PDF and picture in a folder.")
     ap.add_argument("folder", nargs="?", default=str(ROOT / "samples"), help="the folder (default: the samples)")
+    ap.add_argument("--mask", action="store_true", help="also save a copy with personal data hidden")
     ap.add_argument("--mode", default="Auto", choices=["Auto", "Tesseract", "PaddleOCR"], help="OCR for scanned pages")
     ap.add_argument("--translate", metavar="LANG", choices=T.TARGETS,
                     help="also translate every page into this language: " + ", ".join(T.TARGETS))
@@ -79,11 +85,15 @@ def main():
             results = P.process_pages(list(doc), mode, "auto", learner=learner, workers=P.READ_WORKERS)
             learner.cache_put(key, results)
             learner.log(f.name, results, settings)
+        if opts.mask and S.personal_data("\n".join(r["final_text"] for r in results)):
+            (OUT / f"{f.stem}.masked.pdf").write_bytes(M.mask_pdf(data, f.name, results)[0])
         if translator:
             for r in results:
                 r["translation"] = translator.translate_page(r, target)
             (OUT / f"{f.stem}.{target}.txt").write_text(
                 "\n\n".join(f"=== Page {r['page']} ===\n{r['translation']['text']}" for r in results), encoding="utf-8")
+            pdf, _ = RB.rebuild(data, f.name, results, {r["page"]: r["translation"] for r in results}, translator, target)
+            (OUT / f"{f.stem}.{target}.pdf").write_bytes(pdf)
         (OUT / f"{f.stem}.json").write_text(json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=1),
                                             encoding="utf-8")
         flagged = [r["page"] for r in results if r["flags"] and r["type"] != "blank"]

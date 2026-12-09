@@ -4,7 +4,7 @@ summary.py - a quick summary of a processed document, made on this computer (fre
 It does NOT understand the text like an AI would; it uses simple, explainable clues:
   * document type  - keyword clues (e.g. "tax invoice", "closing balance", "signature")
   * key facts      - dates, totals and amounts found with patterns
-  * personal data  - Aadhaar / PAN / phone / IFSC / email patterns (reported, never shown)
+  * personal data  - Aadhaar / PAN / phone / bank details / email (found by mask.py; values never shown)
   * key sentences  - the sentences that use the document's most frequent words
 For a real written summary, use the optional AI summary (local_ai.py: free, on this computer).
 """
@@ -30,15 +30,6 @@ DOC_TYPES = {
     "Delivery note": ["delivery challan", "goods received", "delivery"],
     "Handbook / policy": ["handbook", "policy", "section", "employee"],
     "Order": ["order", "ऑर्डर", "quantity", "qty"],
-}
-
-PII = {
-    "Aadhaar number": r"\b\d{4}\s\d{4}\s\d{4}\b",
-    "PAN": r"\b[A-Z]{5}\d{4}[A-Z]\b",
-    "Phone number": r"(?:\+91[\s-]?)?\b[6-9]\d{4}[\s-]?\d{5}\b",
-    "IFSC code": r"\b[A-Z]{4}0[A-Z0-9]{6}\b",
-    "Email address": r"\b[\w.+-]+@[\w-]+\.[\w.]+\b",
-    "Bank account number": r"(?i)(?:a/c|account)[^\d]{0,25}(\d[\d ]{8,20}\d)",
 }
 
 MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
@@ -79,12 +70,9 @@ def key_facts(pages):
 
 
 def personal_data(text):
-    found = [name for name, pattern in PII.items() if re.search(pattern, text)]
-    # 12 digits in 4-4-4 groups is also how some account numbers are written: only call it Aadhaar
-    # when the document actually talks about Aadhaar (Phase 3a adds the official checksum test)
-    if "Aadhaar number" in found and not re.search(r"(?i)aadha?ar|आधार|uidai", text):
-        found.remove("Aadhaar number")
-    return found
+    """The kinds of personal data in the text (mask.py finds them, with the official checks; it also hides them)."""
+    import mask
+    return mask.kinds(text)
 
 
 def key_sentences(text, n=3):

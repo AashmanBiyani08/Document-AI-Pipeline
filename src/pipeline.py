@@ -33,7 +33,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.5"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.6"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -754,7 +754,8 @@ def final_segments(result):
     segs = []
     garbled = result["signals"]["garbled_share"] > 0.05
     if not garbled:
-        segs += [{"text": b["text"], "source": "PDF text", "conf": 100.0} for b in result["blocks"]]
+        segs += [{"text": b["text"], "source": "PDF text", "conf": 100.0, "bbox": b["bbox"]}  # bbox: where it sits
+                 for b in result["blocks"]]                                                 # (step 7 writes there)
     if result["ocr"]:
         known = _norm_words(" ".join(s["text"] for s in segs))
         for row in rows_of(result["ocr"]["lines"]):
@@ -968,7 +969,8 @@ def drop_running_lines(results):
         segs = r["segments"]
         out = {i: where for i, where in ends(segs) if key(segs[i]["text"]) in running}
         if out and len(out) < len(segs):  # never empties a page
-            r["running"] = [{"text": segs[i]["text"], "where": where} for i, where in sorted(out.items())]
+            r["running"] = [{"text": segs[i]["text"], "where": where, "bbox": segs[i].get("bbox")}
+                            for i, where in sorted(out.items())]
             r["segments"] = [s for i, s in enumerate(segs) if i not in out]
             r["final_text"] = "\n".join(s["text"] for s in r["segments"])
             r["languages"] = page_languages(r["segments"])

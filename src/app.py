@@ -21,7 +21,7 @@ SRC = Path(__file__).resolve().parent
 # Streamlit Community Cloud puts the new files in place after a push but keeps the modules it had already imported, so
 # a new app.py could run with an old learning.py (ImportError). If one of our files changed since it was imported:
 # import them all again, and empty the caches (models and results made by the old code).
-OWN = ("pipeline", "local_ai", "summary", "learning", "translate")
+OWN = ("pipeline", "local_ai", "summary", "learning", "translate", "rebuild", "mask")
 CODE_STAMP = tuple((SRC / f"{name}.py").stat().st_mtime for name in OWN)
 if "pipeline" in sys.modules and getattr(sys.modules["pipeline"], "CODE_STAMP", None) != CODE_STAMP:
     for name in OWN:
@@ -30,7 +30,9 @@ if "pipeline" in sys.modules and getattr(sys.modules["pipeline"], "CODE_STAMP", 
     st.cache_resource.clear()
 sys.path.insert(0, str(SRC))
 import local_ai as LAI  # noqa: E402
+import mask as M  # noqa: E402
 import pipeline as P  # noqa: E402
+import rebuild as RB  # noqa: E402
 import summary as S  # noqa: E402
 import translate as T  # noqa: E402
 from learning import PUBLIC, SHARED, Learner  # noqa: E402
@@ -133,6 +135,63 @@ def render(data: bytes, name: str, number: int, dpi=110):
 def page_count(data: bytes, name: str):
     """Opens the file once to check it can be read (raises P.DocumentError with the reason if not)."""
     return P.open_document(data, name).page_count
+
+
+def show_rebuilt(tr_pages, target, stem):
+    """Step 7: the translated document in its original layout, a download, and each page next to the original."""
+    st.markdown("##### 📄 The translated document, in the original layout")
+    sig = hashlib.sha256(json.dumps({p: t["text"] for p, t in tr_pages.items()}, ensure_ascii=False).encode()).hexdigest()
+    built = entry.setdefault("rebuilt", {}).get(target)
+    if built and built["sig"] != sig:   # a translation was corrected since: make it again
+        built = None
+    if not built:
+        st.caption("The translation is written into the pages, in place of the original text: same positions, sizes "
+                   "and colours; pictures, table lines and numbers stay as they are. Scanned pages and photos are "
+                   "kept as they are for now.")
+        if st.button("📄 Make the translated PDF", type="primary"):
+            with st.spinner("Writing the translation into the pages (table rows and forms line by line)..."):
+                pdf, report = RB.rebuild(data, name, results, tr_pages, get_translator(), target)
+            built = entry["rebuilt"][target] = {"sig": sig, "pdf": pdf, "report": report}
+    if not built:
+        return
+    rep, out_name = built["report"], f"{stem}_{target}.pdf"
+    st.success(f"{rep['parts_written']} part(s) written into {rep['pages_rebuilt']} page(s).")
+    left = rep["kept_pages"] + rep["skipped"] + rep["notes"]
+    if left:
+        with st.expander(f"Left as they were, or worth a look ({len(left)})"):
+            st.markdown("\n".join(f"- {x}" for x in left))
+    st.download_button("⬇ Translated PDF (same layout)", built["pdf"], file_name=out_name, mime="application/pdf")
+    n = len(results)
+    number = st.selectbox("Page", range(1, n + 1), key=f"rebuilt_page_{target}") if n > 1 else 1
+    c = st.columns(2)
+    c[0].image(render(data, name, number), caption=f"Original, page {number}", width="stretch")
+    c[1].image(render(built["pdf"], out_name, number), caption=f"{T.name(target)}, page {number}", width="stretch")
+
+
+def show_masked():
+    """A copy of the document with the personal data hidden: removed from the PDF (not just covered), and the text."""
+    built = entry.get("masked")
+    if not built and st.button("🔒 Make a masked copy", help="Hides Aadhaar, PAN, phone numbers, bank details and "
+                               "e-mail addresses. On pages with real text the values are deleted from the PDF, so they "
+                               "can't be copied out; scanned pages become the cleaned-up scan with black boxes."):
+        with st.spinner("Hiding personal data..."):
+            pdf, report = M.mask_pdf(data, name, results)
+        text = "\n\n".join(f"=== Page {r['page']} ===\n{M.mask_text(r['final_text'])[0]}" for r in results)
+        built = entry["masked"] = {"pdf": pdf, "report": report, "text": text}
+    if not built:
+        return
+    rep, stem = built["report"], Path(name).stem
+    st.success(f"Hidden: {len(rep['hidden'])} value(s): " + ", ".join(
+        f"{f['kind']} {M.hidden(f['value'])}" for f in rep["hidden"]))
+    if rep["not_found"]:
+        st.error("Not hidden in the PDF (its place on the page was not found) - check by hand: " + ", ".join(
+            f"page {f['page']} {f['kind']}" for f in rep["not_found"]))
+    if rep["scans_replaced"]:
+        st.caption(f"Scanned page(s) {', '.join(map(str, rep['scans_replaced']))}: replaced by the cleaned-up scan "
+                   "with the values blacked out.")
+    c = st.columns([1, 1, 2])
+    c[0].download_button("⬇ Masked PDF", built["pdf"], file_name=f"{stem}_masked.pdf", mime="application/pdf")
+    c[1].download_button("⬇ Masked text (TXT)", built["text"], file_name=f"{stem}_masked.txt", mime="text/plain")
 
 
 def show_picture(number, caption):
@@ -449,8 +508,8 @@ with tab_summary:
             if sm["facts"]:
                 st.markdown("**Key facts found:**\n" + "\n".join(f"- {x}" for x in sm["facts"]))
             if sm["personal_data"]:
-                st.warning("Contains personal data: " + ", ".join(sm["personal_data"]) +
-                           ". (Values not shown. Automatic masking comes in Phase 3a.)")
+                st.warning("Contains personal data: " + ", ".join(sm["personal_data"]) + ". Values not shown here.")
+                show_masked()
             if sm["key_sentences"]:
                 st.markdown("**Key sentences:**\n" + "\n".join(f"> {x}\n" for x in sm["key_sentences"]))
     if entry.get("ai_summary"):
@@ -508,6 +567,7 @@ with tab_translation:
                               json.dumps(P.to_json_ready(with_tr), ensure_ascii=False, indent=2),
                               file_name=f"{stem}_results_{target}.json", mime="application/json",
                               help="Everything the pipeline found, with the translation added to each page.")
+        show_rebuilt(tr_pages, target, stem)
 
 
 # ----------------------------------------------------------------- page by page

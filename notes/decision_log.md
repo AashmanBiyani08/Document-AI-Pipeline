@@ -499,3 +499,54 @@ changed. If they changed since they were imported, it imports them again and emp
 made by the old code). Tested: old modules in memory → the app starts with the new ones; a later push → imported
 again once; normal clicks → nothing imported again; the shared-link access code still works. A push no longer needs
 a manual "Reboot app" in the Streamlit dashboard.
+
+## 2026-12-09 - Pipeline 1.4: every feature checked, fixes, a calmer look
+
+**What was done.** Every feature was tried, one after the other, on the 20 samples, the 50-page bundle and
+deliberately broken files (an empty file, a PDF cut short, a CSV renamed to `.pdf`, a PDF with a password). What
+was wrong was fixed with general rules, never by special-casing a sample. A step-by-step testing guide (17 tests,
+what each should show, the known limits and a checklist) was written for checking it all by hand.
+
+**Fixes**
+- *Files that can't be used.* Opening a file now stops with a plain reason (`DocumentError`): "The file is empty
+  (0 bytes).", "The file can't be opened as a PDF or a picture: it may be damaged, cut short, or another kind of
+  file with a .pdf name (FileDataError).", "The PDF is protected by a password. Open it, save a copy without the
+  password, and use that copy." The Run button stays greyed out for such a file; `batch.py` skips it and goes on.
+- *A page that breaks while being read* stays in the results, flagged "check it by hand", and the rest of the
+  document is still read. Results with an error are never cached.
+- *Tables on mixed pages* (a picture next to a table) are read straight from the PDF, as on table pages.
+- *Language of a line: only real words count* (`real_words`). Codes, numbers, e-mail addresses and abbreviations in
+  capitals (GSTIN, PAN) are left out, because langdetect took them for words of another language.
+- *Translation, language of a part.* On a page with several Latin languages, a short part used to take the page's
+  first one, so on sample_16 a French part ("Couleur : blanc mat") was translated as German. Now the detector
+  chooses among the page's own languages (`closest_language`).
+- *Translation corrections can be taken back:* **forget** in the sidebar (Your translation corrections). A
+  translation on screen that used it is dropped, so the next Translate asks the AI again.
+- *Quick summary:* the title loses stray marks at its ends (a speck read as ".", a "/" before a line break), and
+  languages are shown by name.
+- *Teaching a digital PDF page:* the text is saved, and the message says no word fixes are learned from it, because
+  the PDF's own text has no reading mistakes. Word fixes are learned only from OCR pages.
+- *Command line:* `batch.py --mode` and `--translate`, `translate.py --to`.
+- *Look:* a calm blue theme for light and dark mode (`.streamlit/config.toml`). Uploads up to 25 MB, as online; on a
+  laptop `--server.maxUploadSize 200` allows more.
+
+**Measured after the fixes (9 Dec, pipeline 1.4, a copy of the data so nothing in `data/` changed)**
+| Test | Result |
+|---|---|
+| Page sorting, 29 sample pages + 50 bundle pages | 79/79 right |
+| Page languages, the same 79 pages | 74/79 right (71/79 before the real-words rule). Blank pages count as right when they get no language. The 5 misses: two short captions get none (sample_11 p4, bundle p10), the product sheet and its bundle copy are also listed as English (sample_16, bundle p12), the old yellowed Hindi copy is read as English only (bundle p34) |
+| OCR, all 35 answer keys (default settings, AI re-read off) | 94.05% (9 sample pages 95.72%, 26 bundle pages 93.47%), the same as before the fixes |
+| bundle_50.pdf, 4 reading threads | 119 s |
+
+**Known limits found, not fixed yet**
+- Two-column pages come out in the wrong order (sample_03; its photocopy in the bundle, page 48, scores 61%).
+- Repeating headers and footers stay in the text (sample_02).
+- A ruled table in a scan is read as text (sample_08); a table over two pages stays two tables (sample_05).
+- Some Hindi in sample_13's table cells comes out garbled ("माŕा / Qty" instead of "मात्रा / Qty").
+- Text inside a stamp or picture is not read (sample_15); a scan where OCR finds fewer than 15 words is sorted as
+  an image.
+- Very short text (a caption) gets no language (sample_11 page 4, bundle page 10); bundle page 34 (an old yellowed
+  copy of sample_13) is detected as English only; sample_16 is also listed as English because of its heading.
+- A table row that mixes languages may be only partly translated ("LM7-B / Black / Negro / Schwarz").
+- A page-type correction can't be undone from the screen; personal data is reported but not masked yet (Phase 3a).
+- Reading order and headers/footers are not in the plan yet; they would fit with the layout work (Step 7).

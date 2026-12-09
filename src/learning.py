@@ -51,17 +51,50 @@ PRE_OCR = {"image": "scanned"}  # before OCR a photo and a scan look the same; t
 SKIP_IF_BELOW = 0.15            # router skips Tesseract when P(Tesseract is good enough) is below this
 
 
-def _read_jsonl(path):
+def read_jsonl(path):
+    """Rows of a .jsonl file. A damaged line (the program was stopped while writing it, or a hand edit went wrong) is
+    skipped, so one bad line can't stop the app from starting."""
     if not path.exists():
         return []
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
 
 
 def _append_jsonl(path, rows):
     with open(path, "a", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _load_json(path, default):
+    """A saved JSON file, or `default` when it is missing or damaged (the system then starts that part afresh)."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def write_whole(path, data):
+    """Write a whole file in one go: into a temporary file next to it first, then swapped in. If the program stops
+    halfway, the old file is still there, complete (a half-written file could not be read back)."""
+    data = data.encode("utf-8") if isinstance(data, str) else data
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _sorter_vec(signals):
@@ -78,12 +111,16 @@ class Learner:
         (DATA / "cache").mkdir(exist_ok=True)
         self.readonly = PUBLIC or SHARED   # online demo / shared link: read what was learned, never write
         self.exploring = False  # practice mode: always try Tesseract, so the router keeps learning
-        self.fixes = json.loads((DATA / "word_fixes.json").read_text()) if (DATA / "word_fixes.json").exists() else {}
+        self.fixes = {wrong: fix for wrong, fix in _load_json(DATA / "word_fixes.json", {}).items()
+                      if isinstance(fix, dict) and isinstance(fix.get("to"), str)}
         self.sorter, self.sorter_info = None, {}
         if (DATA / "sorter.pkl").exists():
-            saved = pickle.loads((DATA / "sorter.pkl").read_bytes())
-            self.sorter_info = saved["info"]
-            self.sorter = saved["tree"] if saved["info"].get("use_learned") else None
+            try:
+                saved = pickle.loads((DATA / "sorter.pkl").read_bytes())
+                self.sorter_info = saved["info"]
+                self.sorter = saved["tree"] if saved["info"].get("use_learned") else None
+            except Exception:  # noqa: BLE001  damaged, or saved by another scikit-learn version: use the rules
+                self.sorter, self.sorter_info = None, {}  # (the next correction of a page type trains a new one)
         self.router, self.router_info = None, {}
         self.train_router()
 
@@ -108,16 +145,16 @@ class Learner:
                 if (len(x) >= 3 and x != y and re.search(r"\w", x) and x not in kept
                         and difflib.SequenceMatcher(None, x.lower(), y.lower()).ratio() >= 0.6):
                     entry = self.fixes.setdefault(x, {"to": y, "times": 0})
-                    entry["to"], entry["times"] = y, entry["times"] + 1
+                    entry["to"], entry["times"] = y, entry.get("times", 0) + 1
                     new.append(f"{x} → {y}")
-        (DATA / "word_fixes.json").write_text(json.dumps(self.fixes, ensure_ascii=False, indent=1))
+        write_whole(DATA / "word_fixes.json", json.dumps(self.fixes, ensure_ascii=False, indent=1))
         return new
 
     def forget_fix(self, wrong):
         if self.readonly:
             return
         self.fixes.pop(wrong, None)
-        (DATA / "word_fixes.json").write_text(json.dumps(self.fixes, ensure_ascii=False, indent=1))
+        write_whole(DATA / "word_fixes.json", json.dumps(self.fixes, ensure_ascii=False, indent=1))
 
     # ------------------------------------------------------------------ 3. page sorter
     def sort(self, signals):
@@ -135,7 +172,7 @@ class Learner:
     def _sample_signals(self):
         """Measure every sample page once (cached by file date)."""
         path = DATA / "sample_signals.json"
-        cache = json.loads(path.read_text()) if path.exists() else {}
+        cache = _load_json(path, {})
         out = {}
         for f in sorted(SAMPLES.glob("sample_*")):
             key = f"{f.name}|{f.stat().st_mtime}"
@@ -144,7 +181,7 @@ class Learner:
                 cache[key] = [P.measure(page)[0] for page in doc]
             for i, s in enumerate(cache[key], 1):
                 out[(f.name, i)] = s
-        path.write_text(json.dumps(cache))
+        write_whole(path, json.dumps(cache))
         return out
 
     def training_set(self):
@@ -155,9 +192,11 @@ class Learner:
                 key = (r["file"], int(r["page"]))
                 if key in signals:
                     examples[key] = (signals[key], PRE_OCR.get(r["page_type"], r["page_type"]))
-        for fb in _read_jsonl(DATA / "feedback.jsonl"):  # corrections override the answer key
-            if fb.get("correct_type"):
-                examples[(fb["file"], fb["page"])] = (fb["signals"], PRE_OCR.get(fb["correct_type"], fb["correct_type"]))
+        for fb in read_jsonl(DATA / "feedback.jsonl"):  # corrections override the answer key
+            if fb.get("correct_type") and isinstance(fb.get("signals"), dict) and all(
+                    k in fb["signals"] for k in ("chars", "image_cover", "tables", "garbled_share")):
+                examples[(fb.get("file"), fb.get("page"))] = (fb["signals"],
+                                                              PRE_OCR.get(fb["correct_type"], fb["correct_type"]))
         return list(examples.values())
 
     def train_sorter(self):
@@ -179,7 +218,7 @@ class Learner:
         self.sorter_info = {"examples": len(y), "rules_accuracy": rules_acc, "learned_accuracy": learned_acc,
                             "use_learned": use, "trained": time.strftime("%Y-%m-%d %H:%M")}
         self.sorter = tree if use else None
-        (DATA / "sorter.pkl").write_bytes(pickle.dumps({"tree": tree, "info": self.sorter_info}))
+        write_whole(DATA / "sorter.pkl", pickle.dumps({"tree": tree, "info": self.sorter_info}))
         return self.sorter_info
 
     # ------------------------------------------------------------------ 4. OCR router
@@ -196,9 +235,12 @@ class Learner:
         from sklearn.pipeline import make_pipeline
         from sklearn.preprocessing import StandardScaler
         rows = {}
-        for r in _read_jsonl(DATA / "ocr_outcomes.jsonl"):  # the same page seen twice counts once
-            rows[tuple(round(v, 3) for v in _router_vec(r["quality"]))] = \
-                r["tesseract_conf"] >= P.TESSERACT_GOOD_ENOUGH and r.get("covered", True)
+        for r in read_jsonl(DATA / "ocr_outcomes.jsonl"):  # the same page seen twice counts once
+            try:
+                rows[tuple(round(v, 3) for v in _router_vec(r["quality"]))] = \
+                    r["tesseract_conf"] >= P.TESSERACT_GOOD_ENOUGH and r.get("covered", True)
+            except (KeyError, TypeError, ValueError):  # a row missing a value (e.g. edited by hand): skipped
+                continue
         X, y = np.array(list(rows.keys())), np.array(list(rows.values()))
         router, info = None, {"examples": len(y), "active": False, "tesseract_ok": int(y.sum()) if len(y) else 0}
         if len(y) >= 10 and 0 < y.sum() < len(y):
@@ -223,10 +265,14 @@ class Learner:
             "signals": result["signals"], "predicted_type": result["type"], "correct_type": correct_type,
             "text_before": result["final_text"], "text_after": corrected_text}])
         learned = []
-        if result.get("ocr") and corrected_text.strip() != result["final_text"].strip():
-            fixes = self.learn_fixes(result["final_text"], corrected_text)
-            learned.append(f"{len(fixes)} new word fix(es): " + ", ".join(fixes[:6]) if fixes
-                           else "text saved (no one-word spelling fixes to learn from it)")
+        if corrected_text.strip() != result["final_text"].strip():
+            if result.get("ocr"):
+                fixes = self.learn_fixes(result["final_text"], corrected_text)
+                learned.append(f"{len(fixes)} new word fix(es): " + ", ".join(fixes[:6]) if fixes
+                               else "text saved (no one-word spelling fixes to learn from it)")
+            else:  # the PDF's own text: no reading mistakes, so word fixes are learned only from OCR pages
+                learned.append("text saved (it is the PDF's own text, not OCR, so there are no reading mistakes "
+                               "to learn from it)")
         if correct_type != result["type"]:
             i = self.train_sorter()
             learned.append(f"page sorter retrained on {i['examples']} pages: learned {i['learned_accuracy']:.0%} vs "
@@ -236,7 +282,7 @@ class Learner:
     # ------------------------------------------------------------------ 5. history, 6. cache
     def version(self):
         """Changes whenever the system learns something that can change results (so old cached results expire)."""
-        return (f"v{P.VERSION}-fixes{len(self.fixes)}-fb{len(_read_jsonl(DATA / 'feedback.jsonl'))}"
+        return (f"v{P.VERSION}-fixes{len(self.fixes)}-fb{len(read_jsonl(DATA / 'feedback.jsonl'))}"
                 f"-sorter{self.sorter is not None}")
 
     def cache_key(self, data, settings):
@@ -249,9 +295,9 @@ class Learner:
         if self.readonly:
             return None
         path = DATA / "cache" / f"{key}.json"
-        if not path.exists():
+        results = _load_json(path, [])
+        if not results:  # not processed before, or the saved copy is damaged: process the document again
             return None
-        results = json.loads(path.read_text(encoding="utf-8"))
         for r in results:
             png = DATA / "cache" / f"{key}_p{r['page']}.png"
             if r.get("ocr") and png.exists():
@@ -259,12 +305,12 @@ class Learner:
         return results
 
     def cache_put(self, key, results):
-        if self.readonly:
+        if self.readonly or any(r.get("error") for r in results):  # a page failed: try it again next time
             return
-        (DATA / "cache" / f"{key}.json").write_text(json.dumps(P.to_json_ready(results), ensure_ascii=False))
-        for r in results:
+        for r in results:  # the pictures first: a results file only appears once everything it needs is saved
             if r.get("ocr") and r["ocr"].get("_cleaned_png"):
-                (DATA / "cache" / f"{key}_p{r['page']}.png").write_bytes(r["ocr"]["_cleaned_png"])
+                write_whole(DATA / "cache" / f"{key}_p{r['page']}.png", r["ocr"]["_cleaned_png"])
+        write_whole(DATA / "cache" / f"{key}.json", json.dumps(P.to_json_ready(results), ensure_ascii=False))
 
     def log(self, filename, results, settings):
         if self.readonly:
@@ -275,9 +321,9 @@ class Learner:
             "seconds": r["seconds"], "mode": settings.get("mode")} for r in results])
 
     def stats(self):
-        hist = _read_jsonl(DATA / "history.jsonl")
-        ocr = [h for h in hist if any("OpenCV" in s for s in h["route"])]
-        return {"corrections": len(_read_jsonl(DATA / "feedback.jsonl")), "word_fixes": len(self.fixes),
+        hist = read_jsonl(DATA / "history.jsonl")
+        ocr = [h for h in hist if any("OpenCV" in s for s in h.get("route", [])) and isinstance(h.get("seconds"), (int, float))]
+        return {"corrections": len(read_jsonl(DATA / "feedback.jsonl")), "word_fixes": len(self.fixes),
                 "sorter": self.sorter_info, "router": self.router_info, "pages_processed": len(hist),
                 "avg_seconds_ocr_page": float(np.mean([h["seconds"] for h in ocr])) if ocr else None,
                 "cached_documents": len(list((DATA / "cache").glob("*.json")))}
@@ -288,7 +334,11 @@ def practice(folder, learner):
     learner.exploring = True
     files = [f for f in sorted(Path(folder).iterdir()) if f.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}]
     for f in files:
-        doc = P.open_document(f.read_bytes(), f.name)
+        try:
+            doc = P.open_document(f.read_bytes(), f.name)
+        except P.DocumentError as e:
+            print(f"  skipped {f.name}: {e}")
+            continue
         results = [P.process_page(page, i, "Auto", "auto", learner=learner) for i, page in enumerate(doc, 1)]
         learner.log(f.name, results, {"mode": "Auto (practice)"})
         print(f"  practised on {f.name}: " + ", ".join(r["type"] for r in results))

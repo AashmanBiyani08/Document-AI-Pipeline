@@ -33,7 +33,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.4"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.5"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -102,16 +102,19 @@ def script_of(ch):
     return None
 
 
+def garbled_word(word):
+    """None for a word with no Indian-script letters; else True if it mixes in letters from another alphabet or
+    private symbols (a broken text layer: the PDF's font maps some letters to wrong characters)."""
+    scripts = {script_of(c) for c in word} - {None}
+    if not scripts & {"Devanagari", "Tamil"}:
+        return None
+    return any(0x00A0 <= ord(c) <= 0x02FF or 0xE000 <= ord(c) <= 0xF8FF for c in word) or "Latin" in scripts
+
+
 def garbled_share(text):
     """Share of Indian-script words that mix in letters from another alphabet (broken text layer)."""
-    indic = bad = 0
-    for word in text.split():
-        scripts = {script_of(c) for c in word} - {None}
-        weird = any(0x00A0 <= ord(c) <= 0x02FF or 0xE000 <= ord(c) <= 0xF8FF for c in word)
-        if scripts & {"Devanagari", "Tamil"}:
-            indic += 1
-            bad += bool(weird or "Latin" in scripts)
-    return bad / indic if indic >= 5 else 0.0
+    marks = [g for g in map(garbled_word, text.split()) if g is not None]
+    return sum(marks) / len(marks) if len(marks) >= 5 else 0.0
 
 
 def image_cover(page):
@@ -146,18 +149,125 @@ def sort_page(m):
 
 # ------------------------------------------------------------------ 3. EXTRACT (digital)
 
-def extract_blocks(page):
+def extract_blocks(page, tables=()):
     blocks = []
     for x0, y0, x1, y1, text, _, kind in page.get_text("blocks", sort=True):
         text = text.strip()
         if kind == 0 and text:
             blocks.append({"text": text, "bbox": [round(v) for v in (x0, y0, x1, y1)], "language": detect_language(text)})
-    return blocks
+    return reading_order(blocks, [t.bbox for t in tables])
 
 
-def extract_tables(tables):
-    return [{"bbox": [round(v) for v in t.bbox], "rows": [[c or "" for c in row] for row in t.extract()]}
-            for t in tables]
+MIN_GUTTER = 6  # points: the narrowest empty strip between two columns
+
+
+def _gaps(spans, smallest):
+    """The empty stretches between spans (start, end) on one axis, at least `smallest` wide: [(start, end)]."""
+    out, end = [], None
+    for a, b in sorted(spans):
+        if end is not None and a - end >= smallest:
+            out.append((end, a))
+        end = b if end is None else max(end, b)
+    return out
+
+
+def reading_order(blocks, table_boxes=()):
+    """Text blocks in the order a person reads them. The PDF's own order goes line by line across the whole page,
+    which mixes two columns. Here the page is cut into bands at every empty horizontal strip; bands one under the
+    other that share an empty vertical strip (a gutter) belong together, and if both sides of that gutter are
+    columns of running text (at least 2 blocks each, most of them several lines long), the left column is read
+    before the right one. Labels and values of a form, or short table cells, stay row by row. Blocks inside a ruled
+    table are kept together, in their own order."""
+    items, grouped = [], {}
+    for i, b in enumerate(blocks):
+        cx, cy = (b["bbox"][0] + b["bbox"][2]) / 2, (b["bbox"][1] + b["bbox"][3]) / 2
+        t = next((i for i, (x0, y0, x1, y1) in enumerate(table_boxes) if x0 <= cx <= x1 and y0 <= cy <= y1), None)
+        if t is None:
+            items.append({"i": i, "bbox": b["bbox"], "blocks": [b], "lines": b["text"].count("\n") + 1})
+        elif t in grouped:
+            grouped[t]["blocks"].append(b)
+        else:
+            grouped[t] = {"i": i, "bbox": [round(v) for v in table_boxes[t]], "blocks": [b], "lines": 1}
+            items.append(grouped[t])
+    ordered, split = _order(items)
+    return [b for item in ordered for b in item["blocks"]] if split else blocks
+
+
+def _text_columns(left, right):
+    """Both sides of a gutter are columns of running text: at least 2 blocks each, most of them several lines."""
+    return all(len(side) >= 2 and sum(it["lines"] >= 2 for it in side) * 2 >= len(side) for side in (left, right))
+
+
+def _ocr_columns(left, right):
+    """The same for OCR lines (one item per line): each side has at least 4 lines, covers at least 30% of the width,
+    and its lines mostly fill it, as running text does (a receipt's narrow price column does not)."""
+    width = max(it["bbox"][2] for it in right) - min(it["bbox"][0] for it in left)
+
+    def column(side):
+        x0, x1 = min(it["bbox"][0] for it in side), max(it["bbox"][2] for it in side)
+        widths = sorted(it["bbox"][2] - it["bbox"][0] for it in side)
+        return len(side) >= 4 and x1 - x0 >= 0.3 * width and widths[len(widths) // 2] >= 0.5 * (x1 - x0)
+    return column(left) and column(right)
+
+
+def _order(items, columns=_text_columns, min_gutter=MIN_GUTTER):
+    """(items in reading order, whether two columns were found). Without columns the order stays as it was."""
+    items = sorted(items, key=lambda it: it["i"])
+    if len(items) < 4:
+        return items, False
+    by_y = sorted(items, key=lambda it: (it["bbox"][1], it["bbox"][0]))
+    cuts = _gaps([(it["bbox"][1], it["bbox"][3]) for it in by_y], 0.01)
+    bands = [[it for it in by_y if a <= it["bbox"][1] < b] for a, b in
+             zip([-1e9] + [c[1] for c in cuts], [c[1] for c in cuts] + [1e9])]
+    regions = []  # [items, gutter]: neighbouring bands that share a gutter
+    for band in filter(None, bands):
+        gutters = _gaps([(it["bbox"][0], it["bbox"][2]) for it in band], min_gutter)
+        if regions and regions[-1][1]:
+            shared = [(max(a, c), min(b, d)) for a, b in [regions[-1][1]] for c, d in gutters
+                      if min(b, d) - max(a, c) >= min_gutter]
+            if shared:
+                regions[-1][0] += band
+                regions[-1][1] = shared[0]
+                continue
+        regions.append([band, gutters[0] if len(gutters) == 1 else None])
+    out, split = [], False
+    for region, gutter in regions:
+        if gutter:
+            left = [it for it in region if it["bbox"][2] <= gutter[0]]
+            right = [it for it in region if it["bbox"][0] >= gutter[1]]
+            if left and right and columns(left, right):
+                out += _order(left, columns, min_gutter)[0] + _order(right, columns, min_gutter)[0]
+                split = True
+                continue
+        out += sorted(region, key=lambda it: it["i"])
+    return (out if split else items), split
+
+
+def extract_tables(tables, page=None):
+    """Each table as rows of cell texts. With the page given, a cell whose text has broken words (see
+    garbled_word) is read again from a picture of just that cell; "reread" counts those cells."""
+    out = []
+    for t in tables:
+        rows, reread = [[c or "" for c in row] for row in t.extract()], 0
+        for r, row in enumerate(t.rows if page is not None else []):
+            for c, box in enumerate(row.cells):
+                if box and r < len(rows) and c < len(rows[r]) and any(map(garbled_word, rows[r][c].split())):
+                    text = read_cell(page, box, rows[r][c])
+                    if text:
+                        rows[r][c], reread = text, reread + 1
+        out.append({"bbox": [round(v) for v in t.bbox], "rows": rows, "reread": reread})
+    return out
+
+
+def read_cell(page, box, old):
+    """OCR (Tesseract) of one table cell, drawn from the PDF at 300 DPI. None if it gives nothing clean."""
+    pix = page.get_pixmap(clip=pymupdf.Rect(box), dpi=300, colorspace=pymupdf.csGRAY)
+    gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width]
+    bw = cv2.copyMakeBorder(clean_scan(gray), 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=255)
+    scripts = {script_of(ch) for ch in old}
+    lang = "tam" if "Tamil" in scripts else "hin"
+    text = " ".join(ln["text"] for ln in tesseract_lines(bw, lang, psm=6)).strip()
+    return text if text and not any(map(garbled_word, text.split())) else None
 
 
 # ------------------------------------------------------------------ 3. EXTRACT (scanned): clean-up
@@ -410,9 +520,17 @@ def coverage(lines, bw):
 
 def sort_lines(lines):
     """Reading order: group pieces that sit on the same row (e.g. a form label and the handwritten answer
-    next to it, or a receipt item and its price), rows top to bottom, pieces left to right."""
+    next to it, or a receipt item and its price), rows top to bottom, pieces left to right. On a page with two
+    columns of running text (see reading_order), the left column is read before the right one."""
+    lines = sorted(lines, key=lambda x: ((x["box"][1] + x["box"][3]) / 2, x["box"][0]))
+    if lines:
+        width = max(x["box"][2] for x in lines) - min(x["box"][0] for x in lines)
+        ordered, split = _order([{"i": i, "bbox": ln["box"], "blocks": [ln], "lines": 1} for i, ln in enumerate(lines)],
+                                _ocr_columns, max(MIN_GUTTER, 0.015 * width))
+        if split:
+            lines = [it["blocks"][0] for it in ordered]
     rows = []
-    for ln in sorted(lines, key=lambda x: (x["box"][1] + x["box"][3]) / 2):
+    for ln in lines:
         middle = (ln["box"][1] + ln["box"][3]) / 2
         if rows and min(x["box"][1] for x in rows[-1]) <= middle <= max(x["box"][3] for x in rows[-1]):
             rows[-1].append(ln)
@@ -600,12 +718,22 @@ def detect_language(text):
         return "-"
 
 
+def line_parts(text):
+    """A Latin-letter line made of parts split by " / " (a heading or label given in several languages, "Product
+    Sheet / Fiche produit / Ficha") is judged part by part; any other line as a whole."""
+    parts = [p for p in re.split(r"\s+/\s+", text) if p.strip()]
+    if len(parts) > 1 and not any(script_of(c) in SCRIPTS for c in text):
+        return parts
+    return [text]
+
+
 def page_languages(segments):
     weights = {}
     for s in segments:
-        for code in detect_language(s["text"]).split("+"):  # short Latin lines already come back as "-"
-            if code != "-":
-                weights[code] = weights.get(code, 0) + len(s["text"])
+        for part in line_parts(s["text"]):
+            for code in detect_language(part).split("+"):  # short Latin lines already come back as "-"
+                if code != "-":
+                    weights[code] = weights.get(code, 0) + len(part)
     if not weights:  # many short lines (receipts, forms): judge the page as a whole instead
         whole = "\n".join(s["text"] for s in segments)
         for code in detect_language(whole).split("+"):
@@ -652,10 +780,13 @@ def start_page(page, number, ocr_lang="auto", learner=None):
 
     if page_type in ("text", "table", "mixed"):  # pages with real text: text and ruled tables read straight from the PDF
         result["route"].append("PyMuPDF text")
-        result["blocks"] = extract_blocks(page)
+        result["blocks"] = extract_blocks(page, tables)
         if tables:  # also on mixed pages (a picture next to a table): the table is exact text, not a picture
             result["route"].append("PyMuPDF tables")
-            result["tables"] = extract_tables(tables)
+            result["tables"] = extract_tables(tables, page)
+            if sum(t["reread"] for t in result["tables"]):
+                result["route"].append(f"{sum(t['reread'] for t in result['tables'])} table cell(s) with a broken "
+                                       "text layer re-read by Tesseract")
 
     garbled = signals["garbled_share"] > 0.05
     if not (page_type in ("scanned", "mixed") or garbled):
@@ -771,7 +902,7 @@ def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=
             results.append(process_page(page, i + 1, mode, ocr_lang, ai_reread, learner))
             if progress:
                 progress(i + 1, n)
-        return results
+        return drop_running_lines(results)
 
     results, pending = [None] * n, {}
 
@@ -808,6 +939,40 @@ def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=
                     if error is not None:
                         ocr_failed(started, error)
                     finish(j, started, ocr, spent + seconds)
+    return drop_running_lines(results)
+
+
+RUNNING_SHARE = 0.6  # a line at the top or bottom of at least this share of the pages (and of 3) repeats
+
+
+def drop_running_lines(results):
+    """A line repeated at the top or the bottom of most pages (a running header or footer; page numbers and other
+    digits ignored, so "Page 1 of 4" and "Page 2 of 4" match) is not part of each page's own text. It is left out of
+    the page's final text, languages and translation, and kept in result["running"] (with "top" or "bottom")."""
+    pages = [r for r in results if r and r.get("segments")]
+    if len(pages) < 3:
+        return results
+
+    def key(text):
+        return re.sub(r"\d+", "#", " ".join(text.lower().split()))
+
+    def ends(segs):  # the first 2 and last 2 lines of a page
+        return [(i, "top" if i < 2 else "bottom") for i in sorted({0, 1, len(segs) - 2, len(segs) - 1}) if 0 <= i < len(segs)]
+
+    seen = {}
+    for r in pages:
+        for k in {key(r["segments"][i]["text"]) for i, _ in ends(r["segments"])}:
+            seen[k] = seen.get(k, 0) + 1
+    running = {k for k, n in seen.items() if n >= max(3, RUNNING_SHARE * len(pages)) and re.search(r"[^\W\d_]", k)}
+    for r in pages if running else []:
+        segs = r["segments"]
+        out = {i: where for i, where in ends(segs) if key(segs[i]["text"]) in running}
+        if out and len(out) < len(segs):  # never empties a page
+            r["running"] = [{"text": segs[i]["text"], "where": where} for i, where in sorted(out.items())]
+            r["segments"] = [s for i, s in enumerate(segs) if i not in out]
+            r["final_text"] = "\n".join(s["text"] for s in r["segments"])
+            r["languages"] = page_languages(r["segments"])
+            r["route"].append(f"{len(out)} repeating header/footer line(s) left out of the page text")
     return results
 
 

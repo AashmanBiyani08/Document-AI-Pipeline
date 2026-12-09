@@ -109,11 +109,14 @@ def key_sentences(text, n=3):
 def summarize(results, filename):
     """results = list of page results from pipeline.process_page."""
     full = "\n".join(r["final_text"] for r in results)
-    doc_type, _ = guess_type(full)
+    # a header repeated on every page (left out of the page text) usually names the document: it goes first, once
+    top = next((t for r in results if (t := [x["text"] for x in r.get("running", []) if x["where"] == "top"])), [])
+    head = "\n".join(top + [full])
+    doc_type, _ = guess_type(head)
     types = Counter(r["type"] for r in results)
     langs = Counter(c for r in results for c in r["languages"])
     # the first line with words, without stray marks at its ends (a speck read as ".", a "/" before a line break)
-    title = next((t for r in results for ln in r["final_text"].splitlines()
+    title = next((t for ln in head.splitlines()
                   if len(t := ln.strip().lstrip(EDGE_MARKS + ".").rstrip(EDGE_MARKS)) > 3), "")
     overview = [
         f"{len(results)} page(s): " + ", ".join(f"{n} {t}" for t, n in types.most_common()),

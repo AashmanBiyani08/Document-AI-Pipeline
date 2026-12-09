@@ -18,8 +18,10 @@ PDF / image ─▶ 1 Intake ─▶ 2 Sort page ─┬─ text / table ─▶ rea
                                         │      ─(optional)─▶ local AI re-reads the page ─▶ flag for a person
                                         └─ mixed ─▶ both
             ─▶ final text per page (each line tagged with its source) ─▶ language ─▶ JSON / summary
+Reading order: two columns of running text are read left column first; a header or footer repeated on most pages of a
+document (3+ pages) is set aside, not mixed into each page's text
             ─▶ translate (optional, local AI: skip same-language text, reuse saved translations, check every number)
-Learning: corrections → word fixes + retrained sorter · OCR outcomes → router that skips Tesseract on hard pages
+Learning: corrections → word fixes + retrained sorter (each can be taken back with "forget" in the sidebar) · OCR outcomes → router that skips Tesseract on hard pages
 Speed: on a computer 4 pages are read (OCR) at the same time, in threads; PDF work and learning stay in one thread
 ```
 
@@ -110,7 +112,7 @@ brew install cloudflared     # once
 ./share.sh                   # prints a link and an access code to send; Ctrl+C stops sharing
 ```
 - Visitors change nothing: their files, corrections and translations are not kept, and what the system learned
-  stays as it is. The lists of your learned word fixes and translation corrections are hidden from them. They need the access code (`./share.sh mycode` picks your own).
+  stays as it is. The lists of your learned word fixes, translation corrections and page-type corrections are hidden from them. They need the access code (`./share.sh mycode` picks your own).
 - The link works only while the laptop is on and `share.sh` runs (it keeps the laptop awake), and it is new every
   time. Everyone uses your laptop, so with several people at once it gets slower.
 

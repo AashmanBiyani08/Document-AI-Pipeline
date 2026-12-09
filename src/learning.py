@@ -156,6 +156,29 @@ class Learner:
         self.fixes.pop(wrong, None)
         write_whole(DATA / "word_fixes.json", json.dumps(self.fixes, ensure_ascii=False, indent=1))
 
+    @staticmethod
+    def is_type_change(row):
+        return bool(row.get("correct_type")) and row.get("correct_type") != row.get("predicted_type")
+
+    def type_corrections(self):
+        """Saved corrections that changed a page's type, newest first."""
+        return [r for r in reversed(read_jsonl(DATA / "feedback.jsonl")) if self.is_type_change(r)]
+
+    def forget_type(self, file, page):
+        """Take back a page-type correction: the saved corrections that changed this page's type are removed and the
+        page sorter is trained again without them. Word fixes learned from the same correction stay (forget those
+        separately). False when there was nothing to take back."""
+        if self.readonly:
+            return False
+        rows = read_jsonl(DATA / "feedback.jsonl")
+        keep = [r for r in rows if not (self.is_type_change(r) and r.get("file") == file
+                                        and str(r.get("page")) == str(page))]
+        if len(keep) == len(rows):
+            return False
+        write_whole(DATA / "feedback.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in keep))
+        self.train_sorter()
+        return True
+
     # ------------------------------------------------------------------ 3. page sorter
     def sort(self, signals):
         rule_type, rule_reason = P.sort_page(signals)

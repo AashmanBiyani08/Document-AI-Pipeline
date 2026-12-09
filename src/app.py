@@ -260,6 +260,16 @@ with st.sidebar:
                     if any((p["from"], p["text"]) == (src_, text_) for t in pages_.values() for p in t["parts"]):
                         e["translations"].pop(tgt_)
                 st.rerun()
+    type_fixes = [] if PUBLIC or SHARED else learner.type_corrections()
+    if type_fixes:  # the owner's own corrections of page types
+        with st.expander("Your page-type corrections"):
+            j = st.selectbox("Correction", range(len(type_fixes)), key="type_fix_pick", format_func=lambda j: (
+                f"{type_fixes[j]['file']} p.{type_fixes[j]['page']}: {type_fixes[j]['predicted_type']} → "
+                f"{type_fixes[j]['correct_type']}"))
+            if not learner.readonly and st.button("forget", key="type_fix_forget", help=(
+                    "The page sorter is trained again without this correction. Run the document again to see it.")):
+                learner.forget_type(type_fixes[j]["file"], type_fixes[j]["page"])
+                st.rerun()
 
 # ----------------------------------------------------------------- header
 header_band("Sorts every page, reads text, tables, scans and handwriting, checks its own work, summarises and "
@@ -556,6 +566,9 @@ def show_page(r):
             st.caption(f"Signals → chars: {sg['chars']} · image cover: {sg['image_cover']:.0%} · table grids: "
                        f"{sg['tables']} · garbled words: {sg['garbled_share']:.0%}")
             st.markdown("**Route:** " + (" → ".join(r["route"]) or "nothing to extract"))
+            if r.get("running"):
+                st.caption("Left out as a repeating header/footer: " + " · ".join(
+                    f"“{x['text'].replace(chr(10), ' ')}” ({x['where']})" for x in r["running"]))
             if r["ocr"]:
                 o = r["ocr"]
                 st.caption(f"Read as {o['ocr_language']} · tilt fixed {o['tilt_fixed_deg']:+.1f}° · turned upright "

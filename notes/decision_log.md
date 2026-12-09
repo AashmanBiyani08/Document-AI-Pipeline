@@ -550,3 +550,62 @@ what each should show, the known limits and a checklist) was written for checkin
 - A table row that mixes languages may be only partly translated ("LM7-B / Black / Negro / Schwarz").
 - A page-type correction can't be undone from the screen; personal data is reported but not masked yet (Phase 3a).
 - Reading order and headers/footers are not in the plan yet; they would fit with the layout work (Step 7).
+
+## 2026-12-09 - Pipeline 1.5: reading order, repeating headers and footers, clean table cells, undoing a page-type correction
+
+**What was done.** Five of the small known limits from 1.4 were fixed, each with a general rule, never by
+special-casing a sample. Then every labelled page was run with the old code (1.4) and the new code (1.5), each on
+its own copy of `data/`, and the two results compared page by page.
+
+**Fixes**
+- *Two-column pages are read column by column* (`reading_order`, called from `extract_blocks`; the same rule runs on
+  OCR lines in `sort_lines`). The page is cut into bands at every empty horizontal strip; bands one under the other
+  that share an empty vertical strip (a gutter: at least 6 points for PDF text, at least 1.5% of the text's width for
+  OCR lines) belong together. The left column is read before the right one only if both sides are columns of running
+  text: for PDF text at least 2 blocks a side, most of them several lines long; for OCR lines at least 4 lines a side,
+  covering at least 30% of the width, with lines that mostly fill the column (a receipt's narrow price column does
+  not). Otherwise the order stays exactly as before, so forms, receipts and tables keep their row order. Blocks inside
+  a ruled table stay together.
+- *Repeating headers and footers* (`drop_running_lines`, run by `process_pages` after all pages are read). A line among
+  the first or last two lines of at least 3 pages, and of at least 60% of the pages (digits ignored, so "Page 1 of 4"
+  matches "Page 2 of 4"), is left out of each page's final text, languages and translation. It is kept in
+  `result["running"]` (marked top or bottom) and shown under How it was sorted and read. A page is never emptied.
+  The quick summary still uses the header for the title and the document type. Without that, sample_02 came out as a
+  "Report" instead of a "Handbook / policy": caught in the old/new comparison and fixed before the final measurements.
+- *Garbled table cells* (`read_cell`). A table cell from the PDF's text layer with a garbled Hindi or Tamil word (the
+  same test as for whole pages, now `garbled_word`) is read again by Tesseract from a 300 DPI picture of just that
+  cell, and the new text is used only if it is clean. On sample_13, "माŕा / Qty" becomes "मात्रा / Qty" and "राɛश" becomes
+  "राशि", matching the text in `make_samples.py`. The Route says how many cells were re-read.
+- *A heading in several languages* (`line_parts`). A Latin-letter line split by " / " ("Product Sheet / Fiche produit
+  / Ficha / Produktblatt") is judged part by part for the page's languages; parts that short get no language.
+  sample_16 and its bundle copy are now French, Spanish and German, without English. When translating into English,
+  the translator still keeps that heading as it is (checked: `part_language` still says English for it).
+- *A page-type correction can be taken back*: in the sidebar, Your page-type corrections → **forget** (`forget_type`).
+  It removes the saved corrections that changed that page's type and trains the page sorter again. Word fixes learned
+  from the same correction stay (forget those separately). The list is hidden from visitors. Tested on a copy of
+  `data/`, in code and on the screen: the correction is listed, forget removes it, the list disappears, and a second
+  forget finds nothing.
+
+**Measured (9 Dec, pipeline 1.4 vs 1.5, each on its own copy of the data, so nothing in `data/` changed)**
+| Test | 1.4 | 1.5 |
+|---|---|---|
+| Page sorting, 29 sample pages + 50 bundle pages | 79/79 | 79/79 |
+| Page languages, the same 79 pages | 74/79 | 76/79 (left: two short captions with no language, bundle p34 English only) |
+| OCR, all 35 answer keys (default settings) | 94.05% (9 sample pages 95.72%, 26 bundle pages 93.47%) | 95.15% (95.72%, 94.95%) |
+| bundle_50.pdf, 4 reading threads, 3 runs each | 115, 125, 121 s | 129, 118, 131 s: the runs overlap; read one at a time, the pages that looked slower took the same time with both versions (page 48: 2.5 s and 2.4 s) |
+
+Exactly 11 of the 79 pages changed, all of them on purpose: sample_02 pages 1-4 (header and footer left out),
+sample_03 and bundle page 35 (column order), sample_13 and bundle page 22 (table cells), sample_16 and bundle page 12
+(no English), and bundle page 48, the photocopied newsletter, from 61.0% to 99.5% against its answer key. No other page
+changed its type, languages, text, tables or score.
+
+**Known limits still open**
+- A ruled table in a scan is read as text (sample_08); a table over two pages stays two tables (sample_05).
+- Text inside a stamp or picture is not read (sample_15); a scan where OCR finds fewer than 15 words is sorted as an
+  image.
+- Very short text (a caption) gets no language (sample_11 page 4, bundle page 10); bundle page 34 (an old yellowed
+  copy of sample_13) is detected as English only.
+- A table row that mixes languages may be only partly translated ("LM7-B / Black / Negro / Schwarz").
+- Personal data is reported but not masked yet (Phase 3a).
+- Reading order: only one gutter per band is used, so a page with three or more columns keeps the PDF's order.
+  Headers and footers are looked for only in documents of 3 or more pages.

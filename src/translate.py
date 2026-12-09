@@ -12,6 +12,8 @@ How a page is translated:
   5. Check    - every number in the original must still be in the translation (amounts, dates and ID numbers
                 must never change). If one is missing it tries once more; if it is still missing, the part is
                 flagged for a person to check.
+  6. Correct  - in the demo screen a person can type their own translation of any part. It is saved too, and
+                from then on always used instead of the AI's, whenever the same text comes up (in any document).
 
 From the terminal:
     python src/translate.py sample_12.pdf             translate a sample (or any file) into English and print it
@@ -30,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import local_ai as L  # noqa: E402
 import pipeline as P  # noqa: E402
-from learning import DATA, PUBLIC, SHARED  # noqa: E402
+from learning import DATA, PUBLIC, SHARED, read_jsonl, write_whole  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 # code -> (name, code TranslateGemma expects)
@@ -91,8 +93,27 @@ def part_language(text, page_langs):
         return max(other)[1]
     if scripts["Latin"]:
         latin = [c for c in page_langs if c not in INDIC_CJK.values()]
+        if len(latin) > 1:                          # several on the page: the one this short text is closest to
+            return closest_language(text, latin) or latin[0]
         return latin[0] if latin else "en"          # "Total" on a French page -> French; on a Hindi page -> English
     return "-"
+
+
+def closest_language(text, candidates):
+    """Which of the page's languages a short text is in ("Couleur : blanc mat" on a French/Spanish/German page ->
+    French). Choosing among a few known languages works on far less text than detecting one from scratch.
+    None when the detector gives none of them a chance."""
+    words = P.real_words(text)
+    if not words:
+        return None
+    from langdetect import DetectorFactory, detect_langs
+    DetectorFactory.seed = 0
+    try:
+        chance = {x.lang: x.prob for x in detect_langs(" ".join(words))}
+    except Exception:  # noqa: BLE001  langdetect gives up on some texts
+        return None
+    best = max(candidates, key=lambda c: chance.get(c, 0.0))
+    return best if chance.get(best, 0.0) > 0 else None
 
 
 def nothing_to_translate(text):
@@ -114,18 +135,11 @@ def numbers_kept(original, translation):
     return not (numbers(original) - numbers(translation))
 
 
-def _read_jsonl(path):
-    """Rows of a .jsonl file; a damaged line (e.g. the program was stopped while writing it) is skipped."""
-    if not path.exists():
-        return []
-    rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass
-    return rows
+NUMBER_LOST = "a number in the original is missing from the correction - check by hand"
+
+
+def flag_list(parts):
+    return [f"“{p['text'][:50]}…”: {p['flag']}" for p in parts if p.get("flag")]
 
 
 class Translator:
@@ -133,13 +147,59 @@ class Translator:
         self.model = model
         self.path = DATA / "translations.jsonl"
         self.use_saved = use_saved
-        self.saved = {}
+        self.saved = {}         # the AI's checked translations: (model, prompt version, from, to, text) -> translation
+        self.corrections = {}   # a person's own translations: (from, to, text) -> translation, always used first
         if use_saved:
-            for row in _read_jsonl(self.path):
-                self.saved[(row["model"], row["v"], row["from"], row["to"], row["text"])] = row["translation"]
+            for row in read_jsonl(self.path):   # later lines win: the newest correction of a text counts
+                try:
+                    if row.get("by") == "person":
+                        self.corrections[(row["from"], row["to"], row["text"])] = row["translation"]
+                    else:
+                        self.saved[(row["model"], row["v"], row["from"], row["to"], row["text"])] = row["translation"]
+                except (KeyError, TypeError):  # a line missing a value (damaged or edited by hand): skipped
+                    continue
 
     def _key(self, text, src, tgt):
         return (self.model, PROMPT_VERSION, src, tgt, text)
+
+    def correct(self, text, src, tgt, translation):
+        """Save a person's own translation of one part: from now on it is used instead of the AI's, also in other
+        documents. Visitors (online demo, shared link) only change their own screen: nothing is kept for others."""
+        if PUBLIC or SHARED or not self.use_saved:
+            return
+        self.corrections[(src, tgt, text)] = translation
+        DATA.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as f:   # "model"/"v" too: an older copy of this reader skips it
+            f.write(json.dumps({"by": "person", "model": "person", "v": 0, "from": src, "to": tgt, "text": text,
+                                "translation": translation, "time": time.strftime("%Y-%m-%d %H:%M:%S")},
+                               ensure_ascii=False) + "\n")
+
+    def forget(self, src, tgt, text):
+        """Take back a person's translation of a text: from then on the AI's translation is used for it again.
+        True when there was one to forget. The file is written again in one go (a damaged line in it is dropped)."""
+        if PUBLIC or SHARED or not self.use_saved or self.corrections.pop((src, tgt, text), None) is None:
+            return False
+        keep = [row for row in read_jsonl(self.path) if not (
+            row.get("by") == "person" and (row.get("from"), row.get("to"), row.get("text")) == (src, tgt, text))]
+        write_whole(self.path, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in keep))
+        return True
+
+    def correct_page(self, page, edits):
+        """A person corrected parts of a translated page (from translate_page): edits = {part index: their
+        translation}. The page is updated (the same text elsewhere on the page too), the numbers are checked again,
+        and each correction is saved for next time."""
+        for i, new in edits.items():
+            src, text = page["parts"][i]["from"], page["parts"][i]["text"]
+            for j, p in enumerate(page["parts"]):
+                if j == i or (j not in edits and (p["from"], p["text"]) == (src, text)):
+                    p["translation"], p["how"] = new, "corrected by a person"
+                    p.pop("flag", None)
+                    if not numbers_kept(text, new):
+                        p["flag"] = NUMBER_LOST
+            self.correct(text, src, page["to"], new)
+        page["text"] = "\n".join(p["translation"] for p in page["parts"])
+        page["flags"] = flag_list(page["parts"])
+        return page
 
     def _save(self, key, translation):
         self.saved[key] = translation
@@ -187,6 +247,12 @@ class Translator:
                    f"kept: already {name(target)}" if src == target else None)
             parts.append({"from": src, "text": p["text"], "segments": p["segments"],
                           "translation": p["text"] if how else None, "how": how})
+        for p in parts:  # a person's own translation comes first, also for parts the AI would keep as they are
+            fix = self.corrections.get((p["from"], target, p["text"]))
+            if fix is not None:
+                p["translation"], p["how"] = fix, "reused: a person's correction"
+                if not numbers_kept(p["text"], fix):
+                    p["flag"] = NUMBER_LOST
         todo = {}  # identical parts on a page are translated once
         for p in parts:
             if p["how"] is None:
@@ -209,37 +275,43 @@ class Translator:
                             p["flag"] = flag
                     if progress:
                         progress(n / len(todo))
-        flags = [f"“{p['text'][:50]}…”: {p['flag']}" for p in parts if p.get("flag")]
         return {"to": target, "model": self.model, "parts": parts,
-                "text": "\n".join(p["translation"] for p in parts), "flags": flags,
+                "text": "\n".join(p["translation"] for p in parts), "flags": flag_list(parts),
                 "seconds": round(time.time() - t0, 1)}
 
 
 def counts(page_translations):
-    """How many parts were translated by AI / reused / kept, over a list of translate_page results."""
+    """How many parts were translated by AI / reused / kept / corrected by a person, over translate_page results."""
     c = Counter(p["how"].split(":")[0] for t in page_translations for p in t["parts"])
-    return {"AI": c["AI"], "reused": c["reused"], "kept": c["kept"]}
+    return {"AI": c["AI"], "reused": c["reused"], "kept": c["kept"], "corrected": c["corrected by a person"]}
 
 
 def main():
-    args = sys.argv[1:]
-    target = args[args.index("--to") + 1] if "--to" in args else "en"
-    files = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--to")]
-    if not files:
-        print(__doc__)
+    import argparse
+    ap = argparse.ArgumentParser(description="Translate a document (a file, or the name of a sample) with the local AI.")
+    ap.add_argument("file", help="a PDF or picture, or a sample's name such as sample_12.pdf")
+    ap.add_argument("--to", default="en", choices=list(LANGS), help="target language (default: en)")
+    opts = ap.parse_args()
+    path = Path(opts.file) if Path(opts.file).exists() else ROOT / "samples" / opts.file
+    if not path.is_file():
+        print(f"No such file: {opts.file}")
         return
     ok, msg = L.status()
     if not ok:
         print(msg)
         return
     from learning import Learner
-    path = Path(files[0]) if Path(files[0]).exists() else ROOT / "samples" / files[0]
-    data, learner = path.read_bytes(), Learner()
+    target, data, learner = opts.to, path.read_bytes(), Learner()
     settings = {"mode": "Auto", "lang": "auto", "ai_reread": False}
     key = learner.cache_key(data, settings)
     results = learner.cache_get(key)
     if results is None:
-        results = [P.process_page(page, i, learner=learner) for i, page in enumerate(P.open_document(data, path.name), 1)]
+        try:
+            doc = P.open_document(data, path.name)
+        except P.DocumentError as e:
+            print(f"{path.name}: {e}")
+            return
+        results = P.process_pages(list(doc), learner=learner, workers=P.READ_WORKERS)
         learner.cache_put(key, results)
     translator, done = Translator(), []
     for r in results:

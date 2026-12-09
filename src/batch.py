@@ -12,6 +12,7 @@ With --translate it also saves output/batch/<file>.<language>.txt and adds the t
 It uses everything learned so far, and files processed before come back from the cache instantly.
 """
 
+import argparse
 import csv
 import json
 import sys
@@ -21,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pipeline as P  # noqa: E402
 import summary as S  # noqa: E402
+import translate as T  # noqa: E402
 from learning import Learner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,20 +30,30 @@ OUT = ROOT / "output" / "batch"
 TYPES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
 
+def options():
+    ap = argparse.ArgumentParser(description="Run the pipeline on every PDF and picture in a folder.")
+    ap.add_argument("folder", nargs="?", default=str(ROOT / "samples"), help="the folder (default: the samples)")
+    ap.add_argument("--mode", default="Auto", choices=["Auto", "Tesseract", "PaddleOCR"], help="OCR for scanned pages")
+    ap.add_argument("--translate", metavar="LANG", choices=T.TARGETS,
+                    help="also translate every page into this language: " + ", ".join(T.TARGETS))
+    return ap.parse_args()
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    mode = sys.argv[sys.argv.index("--mode") + 1] if "--mode" in sys.argv else "Auto"
-    target = sys.argv[sys.argv.index("--translate") + 1] if "--translate" in sys.argv else None
-    args = [a for a in args if a not in (mode, target)]
-    folder = Path(args[0]) if args else ROOT / "samples"
+    opts = options()
+    mode, target, folder = opts.mode, opts.translate, Path(opts.folder)
+    if not folder.is_dir():
+        print(f"No such folder: {folder}")
+        return
     files = [f for f in sorted(folder.iterdir()) if f.suffix.lower() in TYPES]
+    if not files:
+        print(f"No PDFs or pictures ({', '.join(sorted(TYPES))}) in {folder}")
+        return
     OUT.mkdir(parents=True, exist_ok=True)
     learner = Learner()
     translator = None
     if target:
-        import local_ai
-        import translate as T
-        ready, msg = local_ai.status()
+        ready, msg = T.L.status()
         if not ready:
             print(f"Translation skipped: {msg}\n")
             target = None
@@ -50,6 +62,7 @@ def main():
     settings = {"mode": mode, "lang": "auto", "ai_reread": False}
     rows, t_all = [], time.time()
     print(f"Processing {len(files)} file(s) from {folder} (OCR mode: {mode})\n")
+    skipped = []
     for f in files:
         data = f.read_bytes()
         t0 = time.time()
@@ -57,7 +70,12 @@ def main():
         results = learner.cache_get(key)
         cached = results is not None
         if not cached:
-            doc = P.open_document(data, f.name)
+            try:
+                doc = P.open_document(data, f.name)
+            except P.DocumentError as e:  # one unreadable file must not stop the batch
+                skipped.append(f.name)
+                print(f"  {f.name:<16} skipped: {e}")
+                continue
             results = P.process_pages(list(doc), mode, "auto", learner=learner, workers=P.READ_WORKERS)
             learner.cache_put(key, results)
             learner.log(f.name, results, settings)
@@ -80,12 +98,16 @@ def main():
         print(f"  {f.name:<16} {row['pages']:>2} p  {row['doc_type']:<20} {row['page_types']:<38} "
               f"{'⚠ review p' + row['needs_review_pages'] if flagged else '':<14} {row['seconds']:>5}s"
               f"{'  (cache)' if cached else ''}")
+    if not rows:
+        print("\nNone of the files could be read.")
+        return
     with open(OUT / "summary.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
-    print(f"\n{len(files)} files, {sum(r['pages'] for r in rows)} pages in {time.time() - t_all:.0f} s. "
-          f"{sum(bool(r['needs_review_pages']) for r in rows)} file(s) need a human check.")
+    print(f"\n{len(rows)} files, {sum(r['pages'] for r in rows)} pages in {time.time() - t_all:.0f} s. "
+          f"{sum(bool(r['needs_review_pages']) for r in rows)} file(s) need a human check."
+          + (f" Skipped (can't be read): {', '.join(skipped)}." if skipped else ""))
     print(f"Saved: {OUT / 'summary.csv'} and one JSON per file in {OUT}")
 
 

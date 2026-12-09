@@ -12,6 +12,10 @@ For a real written summary, use the optional AI summary (local_ai.py: free, on t
 import re
 from collections import Counter
 
+from translate import name as lang_name  # language code -> name, as on the rest of the screen
+
+EDGE_MARKS = " /|\\-–—•·*,;:"  # never the first or last character of a title
+
 DOC_TYPES = {
     "Invoice": ["tax invoice", "invoice", "bill to", "due:", "payment by", "commercial invoice", "发票", "合计"],
     "Bank statement": ["statement of account", "opening balance", "closing balance", "withdrawal", "deposit"],
@@ -108,10 +112,12 @@ def summarize(results, filename):
     doc_type, _ = guess_type(full)
     types = Counter(r["type"] for r in results)
     langs = Counter(c for r in results for c in r["languages"])
-    title = next((ln.strip() for r in results for ln in r["final_text"].splitlines() if len(ln.strip()) > 3), "")
+    # the first line with words, without stray marks at its ends (a speck read as ".", a "/" before a line break)
+    title = next((t for r in results for ln in r["final_text"].splitlines()
+                  if len(t := ln.strip().lstrip(EDGE_MARKS + ".").rstrip(EDGE_MARKS)) > 3), "")
     overview = [
         f"{len(results)} page(s): " + ", ".join(f"{n} {t}" for t, n in types.most_common()),
-        "Language(s): " + (", ".join(langs) if langs else "not detected"),
+        "Language(s): " + (", ".join(lang_name(c) for c in langs) if langs else "not detected"),
         f"{sum(len(r['tables']) for r in results)} table(s), "
         f"{sum(bool(r['ocr']) for r in results)} page(s) read with OCR, "
         f"{sum(bool(r['flags']) and r['type'] != 'blank' for r in results)} page(s) need a human check",

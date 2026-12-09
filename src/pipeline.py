@@ -1,7 +1,8 @@
 """
-pipeline.py - the document pipeline, version 1.
+pipeline.py - the document pipeline (VERSION below changes whenever results change).
 
-  1. INTAKE     open a PDF or image, one page at a time (an image = 1 page)
+  1. INTAKE     open a PDF or image, one page at a time (an image = 1 page, a multi-page TIFF = 1 page per frame);
+                a file that can't be read (damaged, empty, password-protected) gets a plain message, not a crash
   2. SORT       measure each page and label it: text / table / scanned / mixed / image / blank
   3. EXTRACT    text & tables straight from the PDF where real text exists (exact, instant, free)
                 scanned / photo / garbled pages -> OpenCV clean-up -> the OCR LADDER:
@@ -15,10 +16,11 @@ pipeline.py - the document pipeline, version 1.
   8. OUTPUT     one "final text" per page (with where each line came from) + JSON
 
   + learning: fixes people make are remembered and applied next time (see learning.py)
-Steps 6 (translate) and 7 (rebuild layout) come in Phase 3.
+Step 6 (translate) is in translate.py. Step 7 (rebuild the translated document in its layout) comes in Phase 3.
 """
 
 import os
+import re
 import threading
 import time
 import unicodedata
@@ -31,7 +33,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.3"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.4"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -46,11 +48,31 @@ BLANK_INK = 0.005              # a scanned page of plain paper with less ink tha
 
 # ------------------------------------------------------------------ 1. INTAKE
 
+class DocumentError(ValueError):
+    """A file that can't be read, with the reason in plain words (shown to the person instead of a crash)."""
+
+
 def open_document(data: bytes, filename: str) -> pymupdf.Document:
-    ext = filename.rsplit(".", 1)[-1].lower()
-    doc = pymupdf.open(stream=data, filetype=ext)
+    """Open a PDF or a picture; a picture becomes a PDF (one page per frame). Raises DocumentError when the file
+    can't be read."""
+    if not data:
+        raise DocumentError("The file is empty (0 bytes).")
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else None
+    try:
+        doc = pymupdf.open(stream=data, filetype=ext)
+    except Exception as e:  # noqa: BLE001  damaged, cut short, or not really a PDF or a picture
+        raise DocumentError("The file can't be opened as a PDF or a picture: it may be damaged, cut short, or "
+                            f"another kind of file with a .{ext} name ({type(e).__name__}).") from e
+    if doc.needs_pass and not doc.authenticate(""):  # "" opens PDFs locked only against editing, not reading
+        raise DocumentError("The PDF is protected by a password. Open it, save a copy without the password, and "
+                            "use that copy.")
     if not doc.is_pdf:
-        doc = pymupdf.open("pdf", doc.convert_to_pdf())
+        try:
+            doc = pymupdf.open("pdf", doc.convert_to_pdf())
+        except Exception as e:  # noqa: BLE001
+            raise DocumentError(f"The picture can't be read ({type(e).__name__}).") from e
+    if doc.page_count == 0:
+        raise DocumentError("The file has no pages.")
     return doc
 
 
@@ -540,6 +562,20 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
 
 # ------------------------------------------------------------------ 5. LANGUAGE
 
+WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")  # letters only, inner ' or - allowed (don't, well-known)
+EDGES = ".,;:!?()[]{}\"'“”‘’|/\\*•·-–—_"
+
+
+def real_words(text):
+    """The words that tell a text's language: letters only. Codes, numbers and e-mail addresses are left out, and so
+    are abbreviations in capitals (GSTIN, PAN, II): a language detector takes them for words of some other language.
+    Text written all in capitals keeps its words."""
+    words = [w for w in (t.strip(EDGES) for t in text.split()) if WORD.fullmatch(w)]
+    if any(c.islower() for c in text):
+        return [w for w in words if not (len(w) > 1 and w.isupper())]
+    return [w.lower() for w in words]
+
+
 def detect_language(text):
     counts = {}
     for c in text:
@@ -552,12 +588,13 @@ def detect_language(text):
     if top != "Latin":
         code = {"Devanagari": "hi", "Tamil": "ta", "Chinese": "zh"}[top]
         return code + "+en" if counts.get("Latin", 0) > 0.3 * sum(counts.values()) else code
-    if counts["Latin"] < 40:
+    words = real_words(text)
+    if sum(len(w) for w in words) < 40:  # too few real words to tell (a label, an address, a line of codes)
         return "-"
     from langdetect import DetectorFactory, detect_langs
     DetectorFactory.seed = 0
     try:
-        best = detect_langs(text)[0]
+        best = detect_langs(" ".join(words))[0]
         return best.lang if best.prob >= 0.85 else "-"
     except Exception:  # noqa: BLE001
         return "-"
@@ -613,12 +650,12 @@ def start_page(page, number, ocr_lang="auto", learner=None):
     result = {"page": number, "type": page_type, "reason": reason, "signals": signals,
               "route": [], "blocks": [], "tables": [], "ocr": None, "flags": []}
 
-    if page_type in ("text", "table", "mixed"):
+    if page_type in ("text", "table", "mixed"):  # pages with real text: text and ruled tables read straight from the PDF
         result["route"].append("PyMuPDF text")
         result["blocks"] = extract_blocks(page)
-    if page_type == "table" or (page_type == "text" and tables):
-        result["route"].append("PyMuPDF tables")
-        result["tables"] = extract_tables(tables)
+        if tables:  # also on mixed pages (a picture next to a table): the table is exact text, not a picture
+            result["route"].append("PyMuPDF tables")
+            result["tables"] = extract_tables(tables)
 
     garbled = signals["garbled_share"] > 0.05
     if not (page_type in ("scanned", "mixed") or garbled):
@@ -672,12 +709,52 @@ def finish_page(result, ocr=None, learner=None):
     return result
 
 
+# ------------------------------------------------------------------ a page that fails must not stop the document
+
+def _why(error):
+    return f"{type(error).__name__}: {error}"[:200]
+
+
+def failed_page(number, error):
+    """A page that could not even be measured (e.g. damaged inside the PDF). It stays in the results, flagged, and the
+    rest of the document is still read. "error" holds the reason; results with it are never cached."""
+    return {"page": number, "type": "error", "reason": f"the page could not be read ({_why(error)})",
+            "signals": {"chars": 0, "image_cover": 0.0, "tables": 0, "garbled_share": 0.0}, "route": [],
+            "blocks": [], "tables": [], "ocr": None, "flags": ["this page could not be read - check it by hand"],
+            "segments": [], "final_text": "", "languages": [], "error": _why(error)}
+
+
+def ocr_failed(result, error):
+    """OCR broke on this page: keep what was read straight from the PDF, and flag the page."""
+    result["error"] = _why(error)
+    result["flags"].append(f"the OCR could not read this page ({type(error).__name__}) - check it by hand")
+
+
+def finish_safely(result, ocr, learner):
+    try:
+        return finish_page(result, ocr, learner)
+    except Exception as e:  # noqa: BLE001
+        result.update(segments=[], final_text="", languages=[], error=_why(e))
+        result["flags"].append(f"this page could not be finished ({type(e).__name__}) - check it by hand")
+        return result
+
+
 def process_page(page, number, mode="Auto", ocr_lang="auto", ai_reread=False, learner=None):
     """Run the whole chain on one page. learner (learning.Learner) adds everything learned so far."""
     t0 = time.time()
-    result, job = start_page(page, number, ocr_lang, learner)
-    ocr = ocr_page(job["image"], mode, job["lang"], ai_reread, learner) if job else None
-    result = finish_page(result, ocr, learner)
+    try:
+        result, job = start_page(page, number, ocr_lang, learner)
+    except Exception as e:  # noqa: BLE001
+        result, job = failed_page(number, e), None
+        result["seconds"] = round(time.time() - t0, 2)
+        return result
+    ocr = None
+    if job:
+        try:
+            ocr = ocr_page(job["image"], mode, job["lang"], ai_reread, learner)
+        except Exception as e:  # noqa: BLE001
+            ocr_failed(result, e)
+    result = finish_safely(result, ocr, learner)
     result["seconds"] = round(time.time() - t0, 2)
     return result
 
@@ -700,12 +777,15 @@ def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=
 
     def read(job):  # in a worker thread: only the OCR ladder, which never touches the PDF
         t, w = time.time(), waited()
-        ocr = ocr_page(job["image"], mode, job["lang"], ai_reread, learner)
-        return ocr, time.time() - t - (waited() - w)  # waiting for a shared reader is not time spent on this page
+        try:
+            ocr, error = ocr_page(job["image"], mode, job["lang"], ai_reread, learner), None
+        except Exception as e:  # noqa: BLE001  handed back to this thread, which flags the page
+            ocr, error = None, e
+        return ocr, error, time.time() - t - (waited() - w)  # waiting for a shared reader is not time on this page
 
     def finish(i, result, ocr, seconds):
         t = time.time()
-        results[i] = finish_page(result, ocr, learner)
+        results[i] = result if result.get("type") == "error" else finish_safely(result, ocr, learner)
         results[i]["seconds"] = round(seconds + time.time() - t, 2)
         if progress:
             progress(n - results.count(None), n)
@@ -713,7 +793,10 @@ def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=
     with ThreadPoolExecutor(workers) as pool:
         for i, page in enumerate(pages):
             t = time.time()
-            result, job = start_page(page, i + 1, ocr_lang, learner)
+            try:
+                result, job = start_page(page, i + 1, ocr_lang, learner)
+            except Exception as e:  # noqa: BLE001
+                result, job = failed_page(i + 1, e), None
             if job is None:
                 finish(i, result, None, time.time() - t)
             else:
@@ -721,7 +804,9 @@ def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=
             while len(pending) >= 2 * workers or (pending and i == n - 1):
                 for f in wait(pending, return_when=FIRST_COMPLETED)[0]:
                     j, started, spent = pending.pop(f)
-                    ocr, seconds = f.result()
+                    ocr, error, seconds = f.result()
+                    if error is not None:
+                        ocr_failed(started, error)
                     finish(j, started, ocr, spent + seconds)
     return results
 

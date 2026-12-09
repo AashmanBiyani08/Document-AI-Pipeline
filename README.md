@@ -45,13 +45,17 @@ The terminal line should start with `(.venv)`. If not: `source .venv/bin/activat
 
 | What | Command |
 |---|---|
-| Demo screen | `streamlit run src/app.py` → http://localhost:8501 (stop: Ctrl+C) · upload your own file, or open "Try a test sample" in the sidebar |
-| A whole folder | `python src/batch.py "path/to/folder"` (default: the samples) · add `--translate en` to translate too |
+| Demo screen | `streamlit run src/app.py` → http://localhost:8501 (stop: Ctrl+C) · upload your own file, or open "Try a test sample" in the sidebar · files over 25 MB: add `--server.maxUploadSize 200` |
+| A whole folder | `python src/batch.py "path/to/folder"` (default: the samples) · add `--translate en` to translate too · `--mode Tesseract` or `--mode PaddleOCR` picks the OCR for scans · a file that can't be opened is skipped |
 | Translate one file | `python src/translate.py sample_12.pdf` · into another language: `--to hi` |
 | Set up the local AI (once) | `python src/local_ai.py --setup` · are the models ready: `python src/local_ai.py` |
 | Score the OCR | `python src/benchmark.py` |
 | Let it practise / retrain | `python src/learning.py --practice` · show what it learned: `python src/learning.py` |
 | Check all tools | `python src/check_tools.py` |
+
+A file that can't be used (empty, damaged or cut short, another kind of file renamed to `.pdf`, or a PDF locked with a
+password) gets a plain message saying what is wrong, and the Run button stays greyed out. A page that breaks while
+being read is flagged "check it by hand" and the rest of the document is still read.
 
 ## Local AI (free, on your own computer)
 Two open AI models run on your own computer through [Ollama](https://ollama.com): free, they work offline, and
@@ -75,7 +79,9 @@ Ollama cannot load it. `--setup` installs the models as llama.cpp files from Hug
   parts (a PDF paragraph, or a line of a scan; scan lines of one paragraph are joined so the model sees whole
   sentences). Parts already in the target language and parts with no words (amounts, dates, codes) are kept as they
   are; translations are saved in `data/translations.jsonl` and reused; every number in the original must still be in
-  the translation, otherwise it tries again and then flags the part for a person.
+  the translation, otherwise it tries again and then flags the part for a person. A translation can be corrected by
+  hand (✏️ Side by side, under each page): the correction is used from then on, in any document, and **forget** in
+  the sidebar takes it back.
 - **AI summary** (button in the demo screen): a short written summary (what the document is, key facts, what
   needs attention). It is told never to repeat ID numbers; in tests it never did, also on the fake KYC form.
 - **Re-reading hard pages** (switch in the sidebar): when Tesseract, PaddleOCR and TrOCR are still below 75% sure,
@@ -104,7 +110,7 @@ brew install cloudflared     # once
 ./share.sh                   # prints a link and an access code to send; Ctrl+C stops sharing
 ```
 - Visitors change nothing: their files, corrections and translations are not kept, and what the system learned
-  stays as it is. They need the access code (`./share.sh mycode` picks your own).
+  stays as it is. The lists of your learned word fixes and translation corrections are hidden from them. They need the access code (`./share.sh mycode` picks your own).
 - The link works only while the laptop is on and `share.sh` runs (it keeps the laptop awake), and it is new every
   time. Everyone uses your laptop, so with several people at once it gets slower.
 

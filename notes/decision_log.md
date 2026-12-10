@@ -609,3 +609,130 @@ changed its type, languages, text, tables or score.
 - Personal data is reported but not masked yet (Phase 3a).
 - Reading order: only one gutter per band is used, so a page with three or more columns keeps the PDF's order.
   Headers and footers are looked for only in documents of 3 or more pages.
+
+## 2026-12-09 - Pipeline 1.6: the translated PDF in the original layout (step 7), masking personal data (Phase 3a)
+
+**What was done**
+- *Step 7, `src/rebuild.py`.* On pages with real text, each translated part goes back into the box its lines came
+  from: the original letters are removed with a PDF redaction that removes text only (pictures, table lines and
+  coloured backgrounds stay), and the translation is written in the same place, size and colour
+  (`insert_htmlbox`, which joins Hindi and Tamil letters and picks a font that has them). Table rows and forms are
+  written line by line, so each cell keeps its place; drawn lines act as walls a translation may not cross.
+  A translation that lost a number is not written: the original stays and the part is listed. Slanted text was left
+  as it is and listed.
+- *Masking, `src/mask.py`.* Finds Aadhaar (12 digits; the official Verhoeff checksum, or the document saying
+  "Aadhaar"), PAN, Indian mobile numbers, bank account numbers written after "account" / "A/c" / "खाता", IFSC codes,
+  card numbers (Luhn check) and e-mail addresses. In text all but the last 4 characters become X. In the PDF the
+  value is deleted (a redaction: it cannot be copied out) and a black box is left; a scanned page becomes the
+  cleaned scan with black boxes over the values. Hiding a little too much is the safer mistake.
+- The app got "📄 Make the translated PDF" (with the original and the translation side by side) and "🔒 Make a masked
+  copy"; `batch.py --translate` also saves the translated PDF, and `--mask` saves masked copies.
+- `private/` (real business documents) was added to `.gitignore`: those files never go to GitHub or the online demo.
+
+## 2026-12-10 - Pipeline 1.7: main fields, Excel and Word, heatmap, compare, dashboard, ask your document, scans translated, pictures
+
+**What was done**
+- *Main fields, `src/fields.py`.* For invoices, receipts and orders (number, dates, buyer, subtotal, tax, total,
+  GSTIN), bank statements (period, hidden account number, balances) and lorry receipts / bilty (G.R. no., date, from,
+  to, consignor, consignee, GSTINs, packages, weight, value, freight, e-way bill no., private marka). Every field has
+  the labels real forms print before it (English, Hindi, Chinese) and the kind of value that must follow (a date, an
+  amount, a GSTIN). GSTINs are checked with their own check character; a total is checked against subtotal + tax.
+  Values OCR read with less than 80% confidence, or from an AI re-read, are marked "check it". Scored with `python src/fields.py --score`
+  against `samples/truth/fields.json` (written from `make_samples.py`): 31 right, 1 close, 0 wrong, 0 missing.
+- *Export, `src/export.py`.* Excel (summary and fields, every line with its source and confidence, one sheet per
+  table with numbers stored as numbers, the translation) and Word (summary, every page's text and tables).
+  openpyxl is loaded only when needed, so the app still runs without it.
+- *Heatmap, `src/heatmap.py`.* Every line coloured: blue = exact PDF text, green = sure, amber = fairly sure,
+  red = below 75% (the same limit that flags a page). Scans are drawn on the straightened grey picture.
+- *Compare, `src/compare.py`.* Two documents' fields side by side (amounts compared as numbers), GSTINs found in
+  both, lines only in one, and how alike the texts are.
+- *Dashboard* of everything processed (pages by type, OCR confidence, time per page, pages per day); file names are
+  hidden on the shared link.
+- *Ask your document* (local AI): the answer must come from the document's text and name the page. Every number in
+  the answer is looked for in the document, and so is the page it names; anything not found is flagged. In a test
+  the model gave a total of 5,500 where the document says 8,625, and the check flagged it.
+- *Scans and photos translated in place*: the page becomes the straightened picture, each changed row is painted
+  over with the paper's own shade and the translation written there; table cells keep their places and numbers are
+  not touched.
+- *Pictures, `src/pictures.py`*: logos, stamps and photos inside a PDF saved as PNG files with their page and box.
+- *Model choice*: Qwen3-VL 8B was tried against the 4B on Hindi pages. It was only slightly better on printed Hindi,
+  1.3 to 2 times slower, no better on handwriting, and both models wrote names that are not on the paper. The 4B
+  stays the default; a value from an AI re-read is always marked "check it".
+
+## 2026-12-10 - Pipeline 1.8: tables in scans, the final test, matching parts, text in pictures, dashboard costs
+
+**What was done**
+- *Ruled tables in scans* (`find_grids`, `scan_tables` in `pipeline.py`). Long horizontal and vertical strokes are
+  kept with a long thin opening (OpenCV); where they meet in one block, the block is a table, and its rule positions
+  are where at least half of the block's width (or height) is ink. The words the OCR already read are put into the
+  cells by where their middle sits (Tesseract now keeps a box per word). An earlier try, reading each cell again with
+  Tesseract, gave junk on the noisy sample_08 and was dropped. On bundle pages 21 and 24 Tesseract was 88% sure but
+  had skipped the writing inside the table's boxes; the coverage check did not catch it, as the table is a small
+  part of the page. Now a cell that holds writing (a mark at least 30% as tall as the cell's inside) but got no word
+  makes Tesseract read the table again with its lines erased; the words found in those cells are added to the cells
+  and to the page's text. Those pages went from 0 to 7 of 12 cells, and their OCR from 93.6% to 96.6% and from 93.2%
+  to 96.3%.
+- *Two OCR slips put right* (`tidy_ocr_text`). An amount can't have two decimal points: "90.964.81" (groups of 3
+  digits, then 2 decimals) becomes "90,964.81", since PaddleOCR reads the thousands comma of a faded copy as a dot.
+  Dates (10.12.2026) and version numbers don't fit the pattern and stay (an IP address would only if its last parts
+  had 3, 3 and 2 digits, as in 10.100.200.30). A "·" stuck to the start of a word
+  (a speck) is dropped. Neither changes the number of words, so word positions stay valid. Scanned tables went from
+  79.5% to 84.7% of cells, OCR from 95.39% to 95.45%.
+- *Repeating headers and footers* now have to sit in the top or bottom 15% of the page (`RUNNING_EDGE`). Before, a
+  body paragraph that happened to end three pages of sample_02 was taken for a footer and left out of the text (text
+  extraction 94.3% on those pages, now 100%). Pages read before this change have no page size saved and are judged
+  as before.
+- *The final test* (`src/evaluate.py`): every measure in the plan against answer keys, in one command. The text and
+  table answers come from the HTML `make_samples.py` draws each page from: the script draws the samples again in
+  memory (same random seed), checks every page is identical to the sample file, and only then uses them.
+  The personal data answer key is `samples/truth/personal_data.json` (the values planted in sample_19).
+- *Matching parts highlighted*: the translated PDF records where each part was written; the screen draws numbered
+  boxes on both pages (🔦 Highlight matching parts), on the straightened picture for scans.
+- *Text inside pictures on digital pages* (a brochure's banner) is translated: each changed line is painted over with
+  the colour around it (the median of a ring around the box) and written in the text's colour (the tenth of the
+  pixels inside that differ most from that background), taken from a picture of the page made before any change. Pictures that were turned, tilted
+  more than 0.2° or cut out of a photo are left as they are and listed.
+- *Checked by eye*: three translated PDFs beside their originals (sample_02 into Hindi, sample_14 into English,
+  sample_10 into Hindi; `notes/results.md`). Two faults were put right with general rules in `parts_of`
+  (`translate.py`): a line read by OCR joins the line before it only when it starts at most one line height below it
+  and overlaps it from side to side (`JOIN_GAP`; on sample_10 the two cards' titles had been joined to the banner's
+  subtitle), and marks alone at the start or end of an OCR line are left out (`LONE_MARKS`; specks read as "..." had
+  cut a sentence of sample_14 in two). The cover over text in a picture reaches 20% of the line's height past the box
+  (`PAINT_PAD`, was 10%), so the text's shadow is covered too.
+- *A scanned page with a ruled table could not be saved* (found by the screen tests): the table's box and the words
+  read again held numpy numbers, which JSON can't write. They are plain numbers now; all 20 samples and the 50-page
+  bundle save.
+- *Dashboard*: the tool that read each page (new pages log it; older pages are read off their route, and a rounded
+  tie between Tesseract and PaddleOCR is shown as "not logged" instead of a guess), seconds per digital page, cost
+  per page (₹0: no paid service is called), words read, and the typing time saved once you type your own typing
+  speed: no speed is assumed.
+
+**Measured (10 Dec, `python src/evaluate.py`, 79 pages, default settings)**
+| Measure | Plan target | Result |
+|---|---|---|
+| Page sorting | set after the first test | 79/79 |
+| Languages | 95% | 96.2% (76/79) |
+| OCR, 35 answer keys | 90% | 95.45% |
+| Text extraction, 18 normal PDF pages | 98% | 99.05% |
+| Tables, all cells | 90% | 94.2% (1,267/1,345): digital 100% (834/834), scanned 84.7% (433/511) |
+| Personal data planted in sample_19 and its 2 bundle copies (one digital, one an old yellowed scan) | reported | 18/18 found and hidden |
+| Main fields | reported | 31 right, 1 close, 0 wrong, 0 missing |
+| Speed, 79 pages read 4 at a time | reported | 174.2 s, 2.21 s a page (no OCR: 1.14 s a page; OCR: 11.32 s) |
+| Cost per page | reported | ₹0: no paid service is called |
+
+Personal data was also found where nobody planted it, three times: "Savings A/c 0000 1234 5678 (SAMPLE)" on the bank
+statement sample_05 and its two bundle copies. That is a real account number pattern, so finding it is right.
+
+**Known limits still open** (the reasons are in `notes/results.md`)
+- A table without ruling lines in a scan is read as plain text (bundle page 32). On copies, specks are still read as
+  dots or commas inside some cells ("40.", "1.19,220.83"), and small digits can slip ("A:" for 1). A table over two
+  pages stays two tables (sample_05).
+- An old yellowed Hindi copy (bundle page 34) is read with the English readers: the script check sees Latin letters,
+  and PaddleOCR is 96% sure of words it cannot read (65% OCR accuracy, languages: English only).
+- Very short text (a caption) gets no language (sample_11 page 4, bundle page 10).
+- On a page with real PDF text, a picture is read only when the page is sorted as mixed, so the stamp on sample_15
+  is not read.
+- Tesseract's Tamil reading puts an invisible U+200C after every pulli: the text looks the same, but a word search can
+  miss it (text extraction 97.17% on sample_17; 100% with those characters taken out).
+- A header or footer is set aside only when it repeats on 60% of a file's pages, so inside a bundle of many documents
+  it stays in the text (bundle pages 36 to 39: 97.15%; the same pages as their own file: 100%).

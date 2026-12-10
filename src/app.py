@@ -137,6 +137,23 @@ def render(data: bytes, name: str, number: int, dpi=110):
     return P.open_document(data, name)[number - 1].get_pixmap(dpi=dpi).tobytes("png")
 
 
+def marked(picture, boxes, scale):
+    """A page picture (PNG bytes or a PIL image) with numbered boxes: a translated part and the original it
+    replaces carry the same number. boxes: [(number, [x0, y0, x1, y1])]; scale: picture pixels per box unit."""
+    import io
+
+    from PIL import Image, ImageDraw
+    img = (picture if isinstance(picture, Image.Image) else Image.open(io.BytesIO(picture))).convert("RGBA")
+    over = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(over)
+    for k, b in boxes:
+        x0, y0, x1, y1 = (v * scale for v in b)
+        draw.rectangle([x0, y0, x1, y1], fill=(255, 196, 0, 55), outline=(214, 120, 0, 255), width=2)
+        draw.rectangle([x0, y0 - 11, x0 + 7 * len(str(k)) + 4, y0], fill=(214, 120, 0, 255))
+        draw.text((x0 + 2, y0 - 11), str(k), fill=(255, 255, 255, 255))
+    return Image.alpha_composite(img, over).convert("RGB")
+
+
 @st.cache_data(max_entries=20)
 def page_count(data: bytes, name: str):
     """Opens the file once to check it can be read (raises P.DocumentError with the reason if not)."""
@@ -170,9 +187,30 @@ def show_rebuilt(tr_pages, target, stem):
     st.download_button("⬇ Translated PDF (same layout)", built["pdf"], file_name=out_name, mime="application/pdf")
     n = len(results)
     number = st.selectbox("Page", range(1, n + 1), key=f"rebuilt_page_{target}") if n > 1 else 1
+    places = rep.get("places", {}).get(number) or rep.get("places", {}).get(str(number)) or []
+    light = st.toggle("🔦 Highlight matching parts", value=bool(places), disabled=not places,
+                      key=f"rebuilt_light_{target}",
+                      help="Each translated part and the original it replaces carry the same number.")
+    left, right = render(data, name, number), render(built["pdf"], out_name, number)
+    left_caption, zoom = f"Original, page {number}", 110 / 72   # render() draws at 110 dpi: points -> pixels
+    if light and places:
+        r = results[number - 1]
+        picture = (r.get("ocr") or {}).get("_gray_jpg")
+        if any("px" in pl for pl in places) and picture:   # a scan: its boxes are on the straightened picture
+            import io
+
+            from PIL import Image
+            pic = Image.open(io.BytesIO(picture))
+            fit_ = 900 / pic.width
+            pic = pic.convert("RGB").resize((900, round(pic.height * fit_)))
+            left = marked(pic, [(k, pl["px"]) for k, pl in enumerate(places, 1) if "px" in pl], fit_)
+            left_caption += " (straightened, as the OCR read it)"
+        else:
+            left = marked(left, [(k, pl["original"]) for k, pl in enumerate(places, 1) if pl.get("original")], zoom)
+        right = marked(right, [(k, pl["translated"]) for k, pl in enumerate(places, 1)], zoom)
     c = st.columns(2)
-    c[0].image(render(data, name, number), caption=f"Original, page {number}", width="stretch")
-    c[1].image(render(built["pdf"], out_name, number), caption=f"{T.name(target)}, page {number}", width="stretch")
+    c[0].image(left, caption=left_caption, width="stretch")
+    c[1].image(right, caption=f"{T.name(target)}, page {number}", width="stretch")
 
 
 def show_masked():
@@ -254,12 +292,30 @@ def show_dashboard():
         m[2].metric("Read with OCR", t["ocr_pages"])
         m[3].metric("To check", t["to_check"], help=f"OCR pages below {P.REVIEW_BELOW}% sure.")
         m[4].metric("Seconds per OCR page", t["avg_seconds_ocr_page"] if t["avg_seconds_ocr_page"] else "-")
-        c = st.columns(3, gap="large")
+        m = st.columns(5)
+        m[0].metric("Seconds per digital page", t["avg_seconds_digital_page"] or "-",
+                    help="Text and table pages read straight from the PDF.")
+        m[1].metric("Cost per page", f"₹{t['cost_per_page']:.0f}",
+                    help="Every tool and model runs on this computer: no paid service is called, so no fees. "
+                         "(The computer's own electricity is not counted.)")
+        m[2].metric("Words read", f"{t['words']:,}" if t["pages_with_words"] else "-",
+                    help=f"On {t['pages_with_words']} page(s): word counts are logged for pages read from 10 Dec 2026.")
+        wpm = m[3].number_input("Your typing speed (words a minute)", min_value=1, max_value=300, value=None, step=5,
+                                placeholder="enter it", key="dash_wpm",
+                                help="Time yourself typing for a minute. The project sets no speed of its own.")
+        minutes = DB.typing_minutes(t["words"], wpm) if t["pages_with_words"] else None
+        m[4].metric("Typing time saved", "-" if minutes is None else
+                    (f"{minutes / 60:.1f} h" if minutes >= 90 else f"{minutes:.0f} min"),
+                    help="The words read ÷ your typing speed: the time it would take to type them by hand.")
+        c = st.columns(2, gap="large")
         with c[0]:
             bars("Pages by type", o["by_type"], horizontal=True)
         with c[1]:
+            bars("Pages by the tool that read them", o["by_tool"], horizontal=True)
+        c = st.columns(2, gap="large")
+        with c[0]:
             bars("OCR pages by how sure the reading was", o["by_band"], horizontal=True)
-        with c[2]:
+        with c[1]:
             bars("Pages per day", o["by_day"])
         if not (PUBLIC or SHARED):
             with st.expander(f"Documents processed ({t['documents']})"):

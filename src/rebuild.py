@@ -18,6 +18,9 @@ that line stays in the original language and is listed. Repeating headers and fo
 Known limit: Hindi and Tamil written this way look right, but text copied out of the new PDF can come out garbled
 (the same font problem as some original Indian PDFs, see pipeline.garbled_share).
 
+Text inside pictures on a digital page (a brochure's banner): each changed line is painted over with the colour
+around it and the translation written there in the text's colour; logos and photos stay as they are.
+
 Scanned pages and photos (step 7b): the page becomes the straightened picture the OCR read. Each changed line is
 painted over with the paper's own shade (sampled just around it) and the translation is written in its place, in the
 text's own shade and about the original letter height, as real text that can be selected. Lines read by the local AI
@@ -234,8 +237,9 @@ def plan_page(page, result, translation, translator=None, target=None):
             skipped.append(f"“{p['text'][:40]}…”: left in the original language ({p['flag']})")
             continue
         if any(segs[i]["source"] != "PDF text" for i in p["segments"]):
-            skipped.append(f"“{p['text'][:40]}…”: inside a picture on a digital page, left as it is")
-            continue
+            if not all(segs[i]["source"] != "PDF text" for i in p["segments"]):
+                skipped.append(f"“{p['text'][:40]}…”: part PDF text, part text inside a picture, left as it is")
+            continue   # text inside a picture: write_picture_text paints and writes it
         mine = where(p["text"], [segs[i].get("bbox") for i in p["segments"]])
         if not mine:
             continue
@@ -265,8 +269,9 @@ def plan_page(page, result, translation, translator=None, target=None):
     return jobs, skipped, lines
 
 
-def write_page(page, jobs, lines, scratch):
-    """Remove the original letters of every changed part, then write the translations. Returns notes."""
+def write_page(page, jobs, lines, scratch, places=None):
+    """Remove the original letters of every changed part, then write the translations. Returns notes. places: a list
+    that gets {"original": box of the original text, "translated": box written into}, in points, per part."""
     notes = []
     changing = [j for j in jobs if j[0] is not None]
     if not changing:
@@ -294,6 +299,8 @@ def write_page(page, jobs, lines, scratch):
                 if wider_scale > scale:
                     target, scale = wider, wider_scale
         spare, used = page.insert_htmlbox(target, text, css=css_of(style, center=center))
+        if places is not None:
+            places.append({"original": list(rect), "translated": list(target)})
         if spare < 0 or used < SMALL_SCALE:
             plain = re.sub(r"<[^>]+>", " ", html.unescape(text))
             notes.append(f"“{plain.strip()[:40]}…”: much longer than the original, written at {used:.0%} of the "
@@ -343,25 +350,17 @@ def _paper_and_ink(gray, box):
     return paper * 0x010101, ink * 0x010101
 
 
-def rebuild_scan(page, result, translation, scratch, translator=None, target=None):
-    """Write the translation onto a scanned page or photo: on the straightened picture the OCR read, each changed
-    line is painted over with the paper's own shade and the translation is written in its place (as real text, so
-    it can be selected and searched). A row that OCR read in separate pieces (a table row, a form line) is translated
-    piece by piece with the translator, so each cell stays in its own place and numbers stay untouched. The picture
-    then replaces the page. Returns (parts written, skipped, notes)."""
-    import statistics
-
-    import cv2
-    import numpy as np
-    ocr = result.get("ocr") or {}
-    picture = ocr.get("_gray_jpg") or ocr.get("_cleaned_png")
-    if not picture:
-        return 0, ["no picture of the page was kept (run the file again)"], []
-    gray = cv2.imdecode(np.frombuffer(picture, np.uint8), cv2.IMREAD_GRAYSCALE)
+def _picture_jobs(result, translation, translator=None, target=None):
+    """What to write where on the picture the OCR read: (jobs [(translation, [row boxes in pixels], original)], rows
+    {segment: (box, pieces)}, skipped). Only parts read by OCR (PDF text is written by write_page). A row that OCR
+    read in separate pieces (a table row, a form line) is translated piece by piece, so each cell keeps its place."""
     rows = _scan_rows(result)
-    jobs, pieces, skipped, notes = [], [], [], []   # jobs: (text, [boxes], original); pieces: (text, box)
+    segs = result.get("segments", [])
+    jobs, pieces, skipped = [], [], []   # pieces: (text, box)
     for p in translation["parts"] if translation else []:
         if p["translation"] is None or p["translation"].strip() == p["text"].strip():
+            continue
+        if any(i < len(segs) and segs[i].get("source") == "PDF text" for i in p["segments"]):
             continue
         mine = [rows.get(i) for i in p["segments"]]
         if not mine or any(m is None for m in mine):
@@ -385,23 +384,13 @@ def rebuild_scan(page, result, translation, scratch, translator=None, target=Non
             elif q["translation"] and q["translation"].strip() != q["text"].strip():
                 said[q["text"]] = q["translation"]
         jobs += [(said[t], [b], t) for t, b in pieces if t in said]
-    if not jobs:
-        return 0, skipped, notes
+    return jobs, rows, skipped
 
-    pic = pymupdf.open()
-    pp = pic.new_page(width=gray.shape[1], height=gray.shape[0])   # 1 picture pixel = 1 point on this page
-    pp.insert_image(pp.rect, stream=picture)
-    all_boxes = [pymupdf.Rect(b) for b, _ in rows.values()]
-    body = statistics.median(b.height for b in all_boxes)   # the usual line height on this page
-    looks = []
-    for text, mine, _ in jobs:   # first paint over every changed line, so no translation is drawn under a later cover
-        colours = [_paper_and_ink(gray, b) for b in mine]
-        for b, (paper, _) in zip(mine, colours):
-            pp.draw_rect(pymupdf.Rect(b) + (-2, -2, 2, 2), color=None, fill=[((paper >> 16) & 255) / 255] * 3)
-        h = statistics.median(b[3] - b[1] for b in mine)
-        h = body if abs(h - body) <= 0.3 * body else h   # ordinary lines share one size; headings keep their own
-        looks.append({"size": max(6.0, h / ROW_TO_FONT), "color": min(c[1] for c in colours), "serif": False,
-                      "bold": False})
+
+def _write_jobs(pp, jobs, looks, all_boxes, scratch, places=None, to_page=None):
+    """Write each job's translation into its box on pp (boxes in pp's own units). Returns notes. places/to_page: where
+    each part went, as {"px": box on the picture, "translated": box in points} (to_page turns a box into points)."""
+    notes = []
     for (text, mine, original), style in zip(jobs, looks):
         rect = pymupdf.Rect(mine[0])
         for b in mine[1:]:
@@ -420,14 +409,138 @@ def rebuild_scan(page, result, translation, scratch, translator=None, target=Non
                 if wider_scale > scale:
                     target, scale = wider, wider_scale
         spare, used = pp.insert_htmlbox(target, html_text, css=css_of(style))
+        if places is not None and to_page:
+            whole = pymupdf.Rect(mine[0])
+            for b in mine[1:]:
+                whole |= b
+            places.append({"px": list(whole), "translated": list(to_page(target))})
         if spare < 0 or used < SMALL_SCALE:
             notes.append(f"“{text.strip()[:40]}…”: much longer than the original, written at {used:.0%} of the "
                          "original size - check it by eye")
+    return notes
+
+
+def rebuild_scan(page, result, translation, scratch, translator=None, target=None, places=None):
+    """Write the translation onto a scanned page or photo: on the straightened picture the OCR read, each changed
+    line is painted over with the paper's own shade and the translation is written in its place (as real text, so
+    it can be selected and searched). A row that OCR read in separate pieces (a table row, a form line) is translated
+    piece by piece with the translator, so each cell stays in its own place and numbers stay untouched. The picture
+    then replaces the page. Returns (parts written, skipped, notes)."""
+    import cv2
+    import numpy as np
+    ocr = result.get("ocr") or {}
+    picture = ocr.get("_gray_jpg") or ocr.get("_cleaned_png")
+    if not picture:
+        return 0, ["no picture of the page was kept (run the file again)"], []
+    gray = cv2.imdecode(np.frombuffer(picture, np.uint8), cv2.IMREAD_GRAYSCALE)
+    jobs, rows, skipped = _picture_jobs(result, translation, translator, target)
+    if not jobs:
+        return 0, skipped, []
+
+    pic = pymupdf.open()
+    pp = pic.new_page(width=gray.shape[1], height=gray.shape[0])   # 1 picture pixel = 1 point on this page
+    pp.insert_image(pp.rect, stream=picture)
+    all_boxes = [pymupdf.Rect(b) for b, _ in rows.values()]
+    body = statistics.median(b.height for b in all_boxes)   # the usual line height on this page
+    looks = []
+    for text, mine, _ in jobs:   # first paint over every changed line, so no translation is drawn under a later cover
+        colours = [_paper_and_ink(gray, b) for b in mine]
+        for b, (paper, _) in zip(mine, colours):
+            pp.draw_rect(pymupdf.Rect(b) + (-2, -2, 2, 2), color=None, fill=[((paper >> 16) & 255) / 255] * 3)
+        h = statistics.median(b[3] - b[1] for b in mine)
+        h = body if abs(h - body) <= 0.3 * body else h   # ordinary lines share one size; headings keep their own
+        looks.append({"size": max(6.0, h / ROW_TO_FONT), "color": min(c[1] for c in colours), "serif": False,
+                      "bold": False})
+    # the picture is shown in the page's box, keeping its shape: a point on it -> a point on the page
+    zoom = min(page.rect.width / pp.rect.width, page.rect.height / pp.rect.height)
+    dx = page.rect.x0 + (page.rect.width - pp.rect.width * zoom) / 2
+    dy = page.rect.y0 + (page.rect.height - pp.rect.height * zoom) / 2
+    notes = _write_jobs(pp, jobs, looks, all_boxes, scratch, places,
+                        lambda r: pymupdf.Rect(dx + r.x0 * zoom, dy + r.y0 * zoom, dx + r.x1 * zoom, dy + r.y1 * zoom))
     # the old page content goes completely, and the picture page (with real text on it) takes its place
     page.add_redact_annot(page.rect, fill=(1, 1, 1))
     page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_REMOVE,
                           graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED, text=pymupdf.PDF_REDACT_TEXT_REMOVE)
     page.show_pdf_page(page.rect, pic, 0, keep_proportion=True)
+    return len(jobs), skipped, notes
+
+
+# ------------------------------------------------------------------ 3c. text inside a picture on a digital page
+
+PAINT_PAD = 0.2  # of a line's height: the cover over text in a picture reaches this far past the OCR box (shadows)
+MAX_TILT = 0.2   # degrees: a digital page's picture is drawn straight; straightened more, the boxes would sit off
+
+
+def _back_and_ink(rgb, box):
+    """In a colour picture: the colour around a box (median of a thin ring outside it) and the text's colour (the
+    inside pixels least like that colour), as (fill colour 0-1, 0xRRGGBB). Text too close to the background is
+    written black on a light background and white on a dark one."""
+    import numpy as np
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = (int(v) for v in box)
+    pad = max(3, (y1 - y0) // 4)
+    X0, Y0, X1, Y1 = max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+    outer = rgb[Y0:Y1, X0:X1].reshape(-1, 3).astype(int)
+    ring = np.ones((Y1 - Y0, X1 - X0), bool)
+    ring[max(0, y0) - Y0:min(h, y1) - Y0, max(0, x0) - X0:min(w, x1) - X0] = False
+    back = np.median(outer[ring.reshape(-1)], axis=0) if ring.any() else np.array([255, 255, 255])
+    inner = rgb[max(0, y0):min(h, y1), max(0, x0):min(w, x1)].reshape(-1, 3).astype(int)
+    if len(inner):
+        far = np.abs(inner - back).sum(axis=1)
+        ink = np.median(inner[far >= np.percentile(far, 90)], axis=0)
+    else:
+        ink = np.zeros(3)
+    if np.abs(ink - back).max() < INK_CONTRAST:
+        ink = np.zeros(3) if back.mean() > 128 else np.full(3, 255)
+    r, g, b = (int(round(v)) for v in ink)
+    return tuple(float(v) / 255 for v in back), (r << 16) | (g << 8) | b
+
+
+def page_colours(page, result):
+    """The page drawn in colour at the size of the picture the OCR read (so the OCR boxes fit it), before anything
+    is changed on it; None when the page has no OCR picture."""
+    import cv2
+    import numpy as np
+    picture = (result.get("ocr") or {}).get("_gray_jpg") or (result.get("ocr") or {}).get("_cleaned_png")
+    if not picture:
+        return None
+    h, w = cv2.imdecode(np.frombuffer(picture, np.uint8), cv2.IMREAD_GRAYSCALE).shape
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(w / page.rect.width, h / page.rect.height), colorspace=pymupdf.csRGB)
+    rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width * 3].reshape(
+        pix.height, pix.width, 3)
+    return rgb if rgb.shape[:2] == (h, w) else cv2.resize(rgb, (w, h))
+
+
+def write_picture_text(page, result, translation, scratch, colours, translator=None, target=None, places=None):
+    """Text inside pictures on a digital page (a brochure's banner, a photo with a caption on it): each changed line
+    is painted over with the colour around it and the translation is written there in the text's own colour, as
+    real text. The rest of the picture (logos, photos) stays as it is. colours: page_colours(), taken before the page
+    was changed. Returns (parts written, skipped, notes)."""
+    ocr = result.get("ocr") or {}
+    jobs, rows, skipped = _picture_jobs(result, translation, translator, target)
+    if not jobs:
+        return 0, skipped, []
+    if colours is None or ocr.get("turned_deg") or abs(ocr.get("tilt_fixed_deg") or 0) > MAX_TILT or any(
+            "cut the document" in s_ for s_ in ocr.get("steps", [])):
+        return 0, skipped + [f"“{t[:40]}…”: inside a picture that was turned or straightened for reading, left as "
+                             "it is" for _, _, t in jobs], []
+    h, w = colours.shape[:2]
+    sx, sy = page.rect.width / w, page.rect.height / h
+    to_page = lambda b: pymupdf.Rect(b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy)  # noqa: E731
+    jobs = [(t, [to_page(b) for b in mine], o) for t, mine, o in jobs]   # pixels -> points
+    all_boxes = [to_page(b) for b, _ in rows.values()]
+    looks = []
+    for _, mine, _ in jobs:   # paint first, so no translation is drawn under a later cover
+        colour = [_back_and_ink(colours, (b.x0 / sx, b.y0 / sy, b.x1 / sx, b.y1 / sy)) for b in mine]
+        for b, (back, _) in zip(mine, colour):
+            pad = max(1.0, PAINT_PAD * b.height)   # also covers a text shadow or soft edge just outside the box
+            page.draw_rect(b + (-pad, -pad, pad, pad), color=None, fill=back, overlay=True)
+        looks.append({"size": max(5.0, statistics.median(b.height for b in mine) / ROW_TO_FONT),
+                      "color": colour[0][1], "serif": False, "bold": False})
+    start = len(places) if places is not None else 0
+    notes = _write_jobs(page, jobs, looks, all_boxes, scratch, places, lambda r: r)
+    for pl in (places or [])[start:]:   # written on the page itself: the original's box is in points too
+        pl["original"] = pl.pop("px")
     return len(jobs), skipped, notes
 
 
@@ -440,12 +553,14 @@ def rebuild(data, filename, results, translations, translator=None, target=None)
     are. Returns (bytes of the translated PDF, report)."""
     doc = P.open_document(data, filename)
     scratch = pymupdf.open()
-    report = {"pages_rebuilt": 0, "parts_written": 0, "kept_pages": [], "skipped": [], "notes": []}
+    report = {"pages_rebuilt": 0, "parts_written": 0, "kept_pages": [], "skipped": [], "notes": [],
+              "places": {}}   # page -> where each translated part sits (the screen highlights them side by side)
     for r in results:
         page = doc[r["page"] - 1]
         tr = translations.get(r["page"])
+        places = report["places"].setdefault(r["page"], [])
         if r["type"] in ("scanned", "image"):   # the whole page is a picture: step 7b
-            written, skipped, notes = rebuild_scan(page, r, tr, scratch, translator, target)
+            written, skipped, notes = rebuild_scan(page, r, tr, scratch, translator, target, places)
             if not written:
                 report["kept_pages"].append(f"page {r['page']}: kept as it is (nothing on the picture to change)")
             report["parts_written"] += written
@@ -461,10 +576,15 @@ def rebuild(data, filename, results, translations, translator=None, target=None)
         if page.rotation:
             report["kept_pages"].append(f"page {r['page']}: kept as it is (the page is turned in the PDF)")
             continue
+        colours = page_colours(page, r) if r.get("ocr") else None   # text inside pictures: before any change
         jobs, skipped, lines = plan_page(page, r, tr, translator, target)
-        notes = write_page(page, jobs, lines, scratch)
-        report["parts_written"] += len(jobs)
-        report["pages_rebuilt"] += bool(jobs)
+        notes = write_page(page, jobs, lines, scratch, places)
+        written = len(jobs)
+        if r.get("ocr"):
+            n_, more_skipped, more_notes = write_picture_text(page, r, tr, scratch, colours, translator, target, places)
+            written, skipped, notes = written + n_, skipped + more_skipped, notes + more_notes
+        report["parts_written"] += written
+        report["pages_rebuilt"] += bool(written)
         report["skipped"] += [f"page {r['page']}: {s}" for s in skipped]
         report["notes"] += [f"page {r['page']}: {n}" for n in notes]
     return doc.tobytes(garbage=3, deflate=True), report

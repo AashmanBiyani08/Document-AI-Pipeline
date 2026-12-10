@@ -31,6 +31,7 @@ import re
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -103,6 +104,13 @@ def _sorter_vec(signals):
 
 def _router_vec(q):
     return [math.log1p(q["specks_per_mpx"]), q["ink"], math.log1p(q["sharpness"]), q["contrast"]]
+
+
+def page_words(r):
+    """Words read on a page: its text, plus its tables read from the PDF (a table in a scan is the same words as
+    the page's OCR lines, so it is not counted twice)."""
+    return len(r.get("final_text", "").split()) + sum(
+        len(c.split()) for t in r.get("tables", []) if t.get("from") != "scan" for row in t["rows"] for c in row if c)
 
 
 class Learner:
@@ -346,7 +354,10 @@ class Learner:
         _append_jsonl(DATA / "history.jsonl", [{
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "file": filename, "page": r["page"], "type": r["type"],
             "route": r["route"], "confidence": r["ocr"]["confidence"] if r.get("ocr") else 100.0,
-            "seconds": r["seconds"], "mode": settings.get("mode")} for r in results])
+            "seconds": r["seconds"], "mode": settings.get("mode"),
+            # what read the page's lines, most lines first, and how many words it gave (for the dashboard)
+            "tools": [t for t, _ in Counter(s["source"] for s in r.get("segments", [])).most_common()],
+            "words": page_words(r)} for r in results])
 
     def stats(self):
         hist = read_jsonl(DATA / "history.jsonl")

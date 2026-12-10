@@ -1,0 +1,11 @@
+{
+  "_about": "Answer key for finding personal data: the fake values planted in sample_19.pdf (a KYC form), copied from s19() in src/make_samples.py. They follow the real formats but belong to no one. Only the kinds the project plan names (Aadhaar, PAN, phone numbers, bank details) plus the email address; evaluate.py checks that each value really is on the page.",
+  "sample_19.pdf": {
+    "Aadhaar number": "0000 1111 2222",
+    "PAN": "ABCDE1234F",
+    "Phone number": "+91 98765 43210",
+    "Email address": "rahul.sample@example.com",
+    "Bank account number": "000012345678",
+    "IFSC code": "FAKE0001234"
+  }
+}

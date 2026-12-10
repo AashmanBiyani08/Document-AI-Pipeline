@@ -29,13 +29,19 @@ if "pipeline" in sys.modules and getattr(sys.modules["pipeline"], "CODE_STAMP", 
     st.cache_data.clear()
     st.cache_resource.clear()
 sys.path.insert(0, str(SRC))
+import compare as CMP  # noqa: E402
+import dashboard as DB  # noqa: E402
+import export as EX  # noqa: E402
+import heatmap as HM  # noqa: E402
 import local_ai as LAI  # noqa: E402
 import mask as M  # noqa: E402
 import pipeline as P  # noqa: E402
+import pictures as PIC  # noqa: E402
 import rebuild as RB  # noqa: E402
 import summary as S  # noqa: E402
 import translate as T  # noqa: E402
-from learning import PUBLIC, SHARED, Learner  # noqa: E402
+import fields as FL  # noqa: E402
+from learning import DATA, PUBLIC, SHARED, Learner, read_jsonl  # noqa: E402
 
 P.CODE_STAMP = CODE_STAMP  # the version of our files this process now runs (compared on the next run)
 
@@ -53,8 +59,8 @@ TYPE_ICON = {"text": "📝", "table": "📊", "scanned": "🖨️", "mixed": "�
 MODES = {"Auto": "Auto ladder (recommended)", "Tesseract": "Tesseract only (fastest)",
          "PaddleOCR": "PaddleOCR only (AI)"}
 STEPS = [("Intake", True), ("Sort pages", True), ("Extract + OCR ladder", True), ("Confidence", True),
-         ("Language", True), ("Translate", "local AI"), ("Rebuild layout", False), ("Output", True),
-         ("Learning", True), ("Summary", True)]
+         ("Language", True), ("Translate", "local AI"), ("Rebuild layout", True), ("Output", True),
+         ("Learning", True), ("Summary", True), ("Main fields", True), ("Compare", True), ("Dashboard", True)]
 
 st.set_page_config(page_title="Document AI Pipeline", page_icon="📄", layout="wide")
 
@@ -146,8 +152,9 @@ def show_rebuilt(tr_pages, target, stem):
         built = None
     if not built:
         st.caption("The translation is written into the pages, in place of the original text: same positions, sizes "
-                   "and colours; pictures, table lines and numbers stay as they are. Scanned pages and photos are "
-                   "kept as they are for now.")
+                   "and colours; pictures, table lines and numbers stay as they are. On scanned pages and photos "
+                   "each line is painted over with the paper's own shade and the translation written in its place "
+                   "(the page becomes the straightened picture).")
         if st.button("📄 Make the translated PDF", type="primary"):
             with st.spinner("Writing the translation into the pages (table rows and forms line by line)..."):
                 pdf, report = RB.rebuild(data, name, results, tr_pages, get_translator(), target)
@@ -199,6 +206,126 @@ def show_picture(number, caption):
         st.image(render(data, name, number), caption=caption, width="stretch")
     except Exception as e:  # noqa: BLE001  a page that can't be drawn must not stop the screen
         st.caption(f"Page {number} can't be shown as a picture ({type(e).__name__}).")
+
+
+def show_heatmap(r):
+    """The page with each piece of text coloured by how sure the reading is (heatmap.py), made once per page."""
+    maps = entry.setdefault("heatmaps", {})
+    if r["page"] not in maps:
+        try:
+            maps[r["page"]] = HM.confidence_map(r, P.open_document(data, name)[r["page"] - 1])
+        except Exception as e:  # noqa: BLE001  a page that can't be drawn must not stop the screen
+            maps[r["page"]] = (None, {}, 0)
+            st.caption(f"The heatmap of page {r['page']} can't be drawn ({type(e).__name__}).")
+    png, counts, unplaced = maps[r["page"]]
+    if not png:
+        st.caption("No text with a position on this page" + (f" ({unplaced} line(s) read by the local AI, which "
+                                                             "gives no positions)." if unplaced else "."))
+        return
+    st.image(png, width="stretch")
+    dots = {"pdf": "🟦", "sure": "🟩", "fair": "🟧", "unsure": "🟥"}
+    st.caption(" · ".join(f"{dots[b]} {n} {HM.LABELS[b]}" for b, n in counts.items() if n)
+               + (f" · {unplaced} line(s) without a position (read by the local AI)" if unplaced else ""))
+    weak = HM.unsure_lines(r)
+    if weak:
+        st.caption("Least sure: " + " · ".join(f"“{short(t, 30)}” ({c:.0f}%)" for t, c in weak[:5]))
+
+
+def bars(title, counts, horizontal=False):
+    """One single-series bar chart (one colour, no legend: the title names it), bars in the given order."""
+    st.markdown(f"**{title}**")
+    if not any(counts.values()):
+        st.caption("Nothing yet.")
+        return
+    df = pd.DataFrame({"Group": list(counts), "Pages": list(counts.values())})
+    st.bar_chart(df, x="Group", y="Pages", horizontal=horizontal, sort=False, height=220,
+                 x_label="Pages" if horizontal else "", y_label="" if horizontal else "Pages")
+
+
+def show_dashboard():
+    """Numbers about everything processed so far (dashboard.py), and one row of main fields per document of this
+    session. File names are shown only in the owner's own copy: the log may hold their private documents."""
+    o = DB.overview(read_jsonl(DATA / "history.jsonl"))
+    t = o["totals"]
+    if t["pages"]:
+        m = st.columns(5)
+        m[0].metric("Documents", t["documents"], help="A document run more than once counts once (its latest run).")
+        m[1].metric("Pages", t["pages"])
+        m[2].metric("Read with OCR", t["ocr_pages"])
+        m[3].metric("To check", t["to_check"], help=f"OCR pages below {P.REVIEW_BELOW}% sure.")
+        m[4].metric("Seconds per OCR page", t["avg_seconds_ocr_page"] if t["avg_seconds_ocr_page"] else "-")
+        c = st.columns(3, gap="large")
+        with c[0]:
+            bars("Pages by type", o["by_type"], horizontal=True)
+        with c[1]:
+            bars("OCR pages by how sure the reading was", o["by_band"], horizontal=True)
+        with c[2]:
+            bars("Pages per day", o["by_day"])
+        if not (PUBLIC or SHARED):
+            with st.expander(f"Documents processed ({t['documents']})"):
+                st.dataframe(pd.DataFrame(o["documents"]), hide_index=True, width="stretch")
+    else:
+        st.caption("Nothing processed yet" + (": visitors' files are not kept, so this stays empty." if learner.readonly
+                                              else "."))
+    runs = st.session_state.get("runs", {})
+    if runs:
+        st.markdown(f"**This session's documents: main fields, one row each** ({len(runs)})")
+        table = []
+        for key, e in runs.items():
+            if "fields_row" not in e:
+                fname = e.get("name") or key.split("|")[1]
+                sm = S.summarize(e["results"], fname)
+                e["fields_row"] = {"File": fname, "Type": sm["doc_type"], **FL.as_row(sm["fields"])}
+            table.append(e["fields_row"])
+        cols = list(dict.fromkeys(k for r in table for k in r if k != "Needs a look")) + ["Needs a look"]
+        df = pd.DataFrame(table, columns=cols).fillna("")
+        st.dataframe(df, hide_index=True, width="stretch")
+        st.download_button("⬇ These rows (CSV)", df.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="documents_fields.csv", mime="text/csv",
+                           help="Opens in Excel. For a whole folder at once: python src/batch.py FOLDER (fields.csv).")
+
+
+def show_compare(results, name):
+    """This document next to another one read in this session: main fields, GSTINs, and lines only in one."""
+    runs = st.session_state.get("runs", {})
+    others = [k for k in runs if k != run_key]
+    if not others:
+        st.info("Read a second document (choose it in the sidebar and press ▶ Run), then come back here: any two "
+                "documents read in this session can be compared, e.g. two versions of one invoice, or a lorry "
+                "receipt and the invoice for the same goods.")
+        return
+    k2 = st.selectbox("Compare with", others[::-1], key=f"cmp_pick_{run_id}",
+                      format_func=lambda k: f"{runs[k].get('name', k)}  ({runs[k].get('mode', '')})")
+    cache = entry.setdefault("compare", {})
+    if k2 not in cache:
+        other = runs[k2]
+        sum_a = S.summarize(results, name)
+        sum_b = S.summarize(other["results"], other.get("name", ""))
+        cache[k2] = CMP.compare(sum_a, results, sum_b, other["results"])
+    c = cache[k2]
+    a, b = name, runs[k2].get("name", "the other document")
+    if a == b:
+        a, b = f"{a} (this run)", f"{b} (other run)"
+    m = st.columns(3)
+    m[0].metric("Texts alike", f"{c['similarity']:.0f}%", help="Word by word, ignoring capitals and line breaks.")
+    m[1].metric("Fields that agree", sum(f["same"] is True for f in c["fields"]))
+    m[2].metric("Fields that differ", sum(f["same"] is False for f in c["fields"]))
+    st.caption(f"**{a}**: {c['types'][0]} · **{b}**: {c['types'][1]}")
+    if c["fields"]:
+        st.dataframe(pd.DataFrame([{"Field": f["field"], a: f["a"] or "", b: f["b"] or "",
+                                    "": {True: "✓ same", False: "≠ differs", None: "only in one"}[f["same"]]}
+                                   for f in c["fields"]]), hide_index=True, width="stretch")
+    p = c["parties"]
+    if p["both"] or p["only_a"] or p["only_b"]:
+        st.caption("**GSTINs in both** (the same business): " + (", ".join(p["both"]) or "none")
+                   + (f" · only in {a}: {', '.join(p['only_a'])}" if p["only_a"] else "")
+                   + (f" · only in {b}: {', '.join(p['only_b'])}" if p["only_b"] else ""))
+    with st.expander(f"Lines only in one of them ({len(c['only_a'])} / {len(c['only_b'])})"):
+        lc = st.columns(2)
+        lc[0].markdown(f"**Only in {a}**")
+        lc[0].code("\n".join(c["only_a"]) or "-", language=None, wrap_lines=True)
+        lc[1].markdown(f"**Only in {b}**")
+        lc[1].code("\n".join(c["only_b"]) or "-", language=None, wrap_lines=True)
 
 
 def lang_label(codes):
@@ -368,6 +495,9 @@ if not name:
                   "the corrections people make are learned for next time.")
     w[2].markdown("**🌐 Summarise and translate**  \nA quick summary, an AI summary and translation into 7 languages, "
                   "with every number checked. The AI runs on your own computer.")
+    st.write("")
+    with st.expander("📊 Dashboard: everything processed so far"):
+        show_dashboard()
     st.stop()
 
 
@@ -409,7 +539,8 @@ if run or st.session_state.pop("run_now", False):
     # a run keeps its own summaries and translations: they always belong to the results on screen, and a new run of
     # the same file (e.g. after teaching a word fix) starts without the old ones, which may no longer match its text
     store.pop(run_key, None)
-    store[run_key] = {"results": results, "cached": from_cache, "wall": time.time() - t0, "note": note,
+    store[run_key] = {"results": results, "cached": from_cache, "wall": time.time() - t0, "note": note, "name": name,
+                      "mode": mode,
                       "summary": None, "ai_summary": None, "translations": {}}
     while len(store) > 5:  # keep the last 5 runs: a long session with many big uploads must not fill the memory
         store.pop(next(iter(store)))
@@ -472,8 +603,13 @@ m[4].metric("Processing time", f"{run_time(results):.1f} s",
             help="From start to end. On a computer 4 pages are read at the same time, so the pages' own times "
                  "(in the overview) add up to more than this.")
 
-tab_overview, tab_pages, tab_summary, tab_translation = st.tabs(
-    ["📋 Overview", "📄 Pages", "📝 Summary", "🌐 Translation"])
+tab_overview, tab_pages, tab_summary, tab_translation, tab_compare, tab_dash = st.tabs(
+    ["📋 Overview", "📄 Pages", "📝 Summary", "🌐 Translation", "🔀 Compare", "📊 Dashboard"])
+
+with tab_compare:
+    show_compare(results, name)
+with tab_dash:
+    show_dashboard()
 
 # ----------------------------------------------------------------- overview: one row per page
 with tab_overview:
@@ -482,10 +618,46 @@ with tab_overview:
                                                     help="OCR confidence; 100 for exact text from the PDF"),
         "Page": st.column_config.NumberColumn("Page", width="small"),
         "Time (s)": st.column_config.NumberColumn("Time (s)", format="%.1f")})
-    st.download_button("⬇ Download results (JSON)", json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=2),
-                       file_name=Path(name).stem + "_results.json", mime="application/json",
-                       help="Everything the pipeline found: page types, text with its source, tables, languages, "
-                            "confidence and flags.")
+    dl = st.columns(4)
+    dl[0].download_button("⬇ Download results (JSON)",
+                          json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=2),
+                          file_name=Path(name).stem + "_results.json", mime="application/json", width="stretch",
+                          help="Everything the pipeline found: page types, text with its source, tables, languages, "
+                               "confidence and flags.")
+    if "export" not in entry:  # made once per document (and again after a translation is added)
+        entry["export"] = {}
+    tr_all = entry.get("translations") or {}
+    tr_last = tr_all[list(tr_all)[-1]] if tr_all else None
+    ex_key = list(tr_all)[-1] if tr_all else ""
+    if ex_key not in entry["export"]:
+        ex_sum = S.summarize(results, name)
+        try:
+            xlsx = EX.to_excel(results, ex_sum, tr_last)
+        except ImportError:  # openpyxl missing: everything else still works
+            xlsx = None
+        entry["export"] = {ex_key: (xlsx, EX.to_word(results, ex_sum, tr_last))}
+    xlsx, docx = entry["export"][ex_key]
+    dl[1].download_button("⬇ Excel (.xlsx)", xlsx or b"", file_name=Path(name).stem + ".xlsx", width="stretch",
+                          disabled=xlsx is None,
+                          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                          help="Summary and main fields, every line of text, and each table on its own sheet "
+                               "(numbers stored as numbers)" + (", and the translation." if tr_last else "."))
+    dl[2].download_button("⬇ Word (.docx)", docx, file_name=Path(name).stem + ".docx", width="stretch",
+                          mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                          help="Summary and main fields, then each page's text with its tables as Word tables"
+                               + (", and the translation." if tr_last else "."))
+    if "pictures" not in entry:
+        try:
+            entry["pictures"] = PIC.extract(P.open_document(data, name))
+        except Exception:  # noqa: BLE001  a picture that can't be read must not stop the screen
+            entry["pictures"] = []
+    pics = entry["pictures"]
+    dl[3].download_button(f"⬇ Pictures ({len(pics)})", PIC.as_zip(pics, Path(name).stem) if pics else b"",
+                          file_name=Path(name).stem + "_pictures.zip", mime="application/zip", width="stretch",
+                          disabled=not pics,
+                          help="The logos, stamps and photos placed on the pages, as PNG files, with pictures.json "
+                               "saying where each one sits (page, and box in points from the top-left)." if pics else
+                               "No separate pictures in this file (a scan or photo is one picture: the page itself).")
 
 # ----------------------------------------------------------------- summary (optional)
 with tab_summary:
@@ -505,6 +677,15 @@ with tab_summary:
         with st.container(border=True):
             st.markdown(f"**Looks like:** {sm['doc_type']}" + (f" - *{sm['title']}*" if sm["title"] else ""))
             st.markdown("\n".join(f"- {x}" for x in sm["overview"]))
+            if sm.get("fields"):
+                st.markdown("**Main fields** (found from the labels printed on the document; ✓ = checked, "
+                            "⚠ = a check failed, look at it):")
+                table = pd.DataFrame([{"Field": f["field"], "Value": f["value"],
+                                       "Check": {True: "✓", False: "⚠", None: ""}[f["check"]], "Note": f["note"]}
+                                      for f in sm["fields"]])
+                st.dataframe(table, hide_index=True, width="stretch")
+                st.download_button("⬇ Main fields (CSV)", table.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{Path(name).stem}.fields.csv", mime="text/csv")
             if sm["facts"]:
                 st.markdown("**Key facts found:**\n" + "\n".join(f"- {x}" for x in sm["facts"]))
             if sm["personal_data"]:
@@ -519,6 +700,35 @@ with tab_summary:
         else:
             with st.container(border=True):
                 st.markdown("**AI summary** (local AI, on this computer):\n\n" + text)
+
+    st.markdown("##### 💬 Ask your document")
+    with st.form(f"ask_{run_id}", clear_on_submit=False, border=False):
+        qc = st.columns([5, 1], vertical_alignment="bottom")
+        question = qc[0].text_input("Question", placeholder="e.g. What is the total? Who is the consignee? "
+                                    "कुल राशि कितनी है?", label_visibility="collapsed", disabled=not ai_ok)
+        asked = qc[1].form_submit_button("Ask", width="stretch", disabled=not ai_ok)
+    if not ai_ok:
+        st.caption(ai_msg)
+    st.caption("The local AI answers only from this document's text and names the page. Every number in its answer "
+               "is checked against the document, and so is the page it names.")
+    if asked and question.strip():
+        with st.spinner("The local AI is reading the document..."):
+            entry.setdefault("answers", []).insert(0, (question.strip(), LAI.ask(question, S.for_ai(results))))
+    for q, a in entry.get("answers", [])[:5]:  # the latest first
+        with st.container(border=True):
+            st.markdown(f"**Q:** {q}")
+            if a["error"]:
+                st.error(f"No answer: {a['error']}")
+                continue
+            st.markdown(a["answer"])
+            if a["unchecked"]:
+                st.warning("Not found in the document, so check it: " + ", ".join(a["unchecked"])
+                           + ". The AI may have worked it out or made it up.")
+            for note in a.get("wrong_pages", []):
+                st.warning(f"Page reference is wrong: {note}.")
+            st.caption(f"Read pages {', '.join(map(str, a['pages'][:20]))}{' ...' if len(a['pages']) > 20 else ''}"
+                       + (" (the most relevant parts: the whole document is too long for the AI at once)"
+                          if a["partial"] else ""))
 
 # ----------------------------------------------------------------- translation (optional, local AI)
 with tab_translation:
@@ -609,8 +819,13 @@ def show_page(r):
     """Everything about one page: picture, how it was sorted and read, final text, translation, tables, teaching."""
     left, right = st.columns([1, 1.3], gap="large")
     with left:
+        view = st.segmented_control("Show", ["Original page", "🌡 How sure (heatmap)"], default="Original page",
+                                    key=f"view_{run_id}_{r['page']}", label_visibility="collapsed")
         with st.container(border=True):
-            show_picture(r["page"], "Original page")
+            if view and view.startswith("🌡"):
+                show_heatmap(r)
+            else:
+                show_picture(r["page"], "Original page")
         if r["ocr"] and r["ocr"].get("_cleaned_png"):
             with st.expander("What the OCR saw (after OpenCV clean-up)"):
                 st.image(r["ocr"]["_cleaned_png"], width="stretch")

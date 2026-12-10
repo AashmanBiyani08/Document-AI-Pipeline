@@ -4,6 +4,7 @@ summary.py - a quick summary of a processed document, made on this computer (fre
 It does NOT understand the text like an AI would; it uses simple, explainable clues:
   * document type  - keyword clues (e.g. "tax invoice", "closing balance", "signature")
   * key facts      - dates, totals and amounts found with patterns
+  * main fields    - invoice no., dates, GSTIN, totals; G.R. no., consignor, consignee ... on a bilty (fields.py)
   * personal data  - Aadhaar / PAN / phone / bank details / email (found by mask.py; values never shown)
   * key sentences  - the sentences that use the document's most frequent words
 For a real written summary, use the optional AI summary (local_ai.py: free, on this computer).
@@ -12,11 +13,16 @@ For a real written summary, use the optional AI summary (local_ai.py: free, on t
 import re
 from collections import Counter
 
+import fields
+
 from translate import name as lang_name  # language code -> name, as on the rest of the screen
 
 EDGE_MARKS = " /|\\-–—•·*,;:"  # never the first or last character of a title
 
 DOC_TYPES = {
+    "Lorry receipt / bilty": ["consignor", "consignee", "consignment note", "lorry receipt", "bilty", "bilti", "बिल्टी",
+                              "g.r. no", "gr no", "said to contain", "transporter id", "freight", "भेजने वाला",
+                              "पाने वाला", "e-way", "private marka", "माल प्राप्ति रसीद", "ट्रांसपोर्ट", "transport"],
     "Invoice": ["tax invoice", "invoice", "bill to", "due:", "payment by", "commercial invoice", "发票", "合计"],
     "Bank statement": ["statement of account", "opening balance", "closing balance", "withdrawal", "deposit"],
     "Receipt": ["bill:", "thank you", "visit again", "cgst", "sgst", "upi paid", "cash", "change due"],
@@ -114,7 +120,8 @@ def summarize(results, filename):
         f"{sum(bool(r['flags']) and r['type'] != 'blank' for r in results)} page(s) need a human check",
     ]
     return {"file": filename, "doc_type": doc_type, "title": title[:100], "overview": overview,
-            "facts": key_facts(results), "personal_data": personal_data(full),
+            "facts": key_facts(results), "fields": fields.extract(results, doc_type),
+            "personal_data": personal_data(full),
             "key_sentences": key_sentences(full)}
 
 

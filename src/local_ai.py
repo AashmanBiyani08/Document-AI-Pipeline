@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 import requests
@@ -77,7 +78,17 @@ SETUP = {
                    "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a", 2_497_281_664),
                   ("Qwen/Qwen3-VL-4B-Instruct-GGUF", "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",  # its picture reader
                    "30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d", 453_974_304)]},
+    # optional, on trial (Dec 2026): the larger Qwen3-VL, the best open model up to 8B on printed Hindi scans in
+    # one 2026 study (arXiv 2606.29213). Official Qwen files, Apache-2.0 licence. Kept only if it reads our pages better.
+    "assistant-8b": {
+        "model": "qwen3-vl-gguf:8b", "about": "Qwen3-VL 8B (optional, larger), for re-reading hard pages",
+        "template": QWEN_TEMPLATE, "stop": "<|im_end|>",
+        "files": [("Qwen/Qwen3-VL-8B-Instruct-GGUF", "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+                   "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2", 5_027_784_800),
+                  ("Qwen/Qwen3-VL-8B-Instruct-GGUF", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf",
+                   "c6ba85508d82f42590e6eb77d5340369ab6fecf107a7561d809523d8aa5f3bfd", 752_289_728)]},
 }
+DEFAULT_SETUP = ("translation", "assistant")   # what a plain --setup installs
 
 SUMMARY_PROMPT = (
     "Below is the text extracted from a document (pages are separated by '=== Page N ===').\n"
@@ -221,6 +232,114 @@ def summarize(document_text, model=ASSISTANT_MODEL):
     return text, None
 
 
+ASK_PROMPT = (
+    "Answer the question using ONLY the document parts below (each starts with '=== Page N ===').\n"
+    "- Be short: one to three sentences, or a short list.\n"
+    "- After each fact write the page it is on, like (page 2).\n"
+    "- Copy numbers, dates and names exactly as the document writes them.\n"
+    "- If the document does not answer the question, say only: The document does not say.\n"
+    "- Answer in the language of the question.\n"
+    "- Never repeat personal ID numbers (Aadhaar, PAN, bank account, phone): say only that they are present.\n\n")
+
+
+def _words(text):
+    return set(re.findall(r"\w{2,}", text.lower()))
+
+
+def _pick_parts(question, document_text, room):
+    """The parts of the document most likely to hold the answer, as many as fit in `room` tokens, in document
+    order. Parts are pages (a long page is cut into paragraphs); a part scores by how many of the question's words
+    it has (rare words count more, so 'consignee' matters more than 'the')."""
+    parts = []
+    for page in re.split(r"\n\n(?==== Page \d+ ===)", document_text):
+        head, _, body = page.partition("\n")
+        if _tokens(page) <= room / 2:
+            parts.append((head, body))
+            continue
+        chunk = []
+        for para in body.split("\n"):
+            if chunk and _tokens("\n".join(chunk + [para])) > room / 4:
+                parts.append((head, "\n".join(chunk)))
+                chunk = []
+            chunk.append(para)
+        if chunk:
+            parts.append((head, "\n".join(chunk)))
+    q = _words(question)
+    seen_in = {w: sum(w in _words(b) for _, b in parts) for w in q}
+    score = [sum(1 / seen_in[w] for w in q & _words(b) if seen_in[w]) for _, b in parts]
+    order = sorted(range(len(parts)), key=lambda i: -score[i])
+    kept, used = [], 0
+    for i in order:
+        size = _tokens(parts[i][0] + parts[i][1])
+        if used + size > room:
+            continue
+        kept.append(i)
+        used += size
+    return [parts[i] for i in sorted(kept)], len(kept) < len(parts)
+
+
+def _digits(text):
+    """Every number in a text with its separators removed (1,00,000.00 -> 100000.00), in Western digits."""
+    text = "".join(str(unicodedata.digit(c)) if c.isdigit() and not c.isascii() else c for c in text)
+    out = set()
+    for n in re.findall(r"\d[\d,.]*\d|\d", text):
+        n = n.replace(",", "")
+        out |= {n, re.sub(r"\.0+$", "", n)}
+    return out
+
+
+def unchecked_numbers(answer, source_text):
+    """Numbers in an AI answer that are not in the document text it was given (page references left out)."""
+    body = re.sub(r"\((?:page|pages|p\.)\s*[\d,\s and-]+\)", " ", answer, flags=re.I)
+    have = _digits(source_text)
+    return sorted(n for n in _digits(body) - have if re.sub(r"\.0+$", "", n) not in have and len(n) > 1)
+
+
+def wrong_pages(answer, parts):
+    """Numbers and codes the answer says are on page N but that are only on other pages of what it was shown:
+    ["HR-2026-1107 is on page 25, not page 1"]. parts: [(=== Page N === header, text)]."""
+    page_text = {}
+    for head, body in parts:
+        m = re.search(r"\d+", head)
+        if m:
+            page_text[int(m[0])] = page_text.get(int(m[0]), "") + "\n" + body
+    notes = []
+    for sentence in re.split(r"(?<=[.!?।])\s+|\n+", answer):
+        cited = {int(n) for ref in re.findall(r"\((?:page|pages|p\.)\s*([\d,\s and-]+)\)", sentence, flags=re.I)
+                 for n in re.findall(r"\d+", ref)}
+        if not cited:
+            continue
+        body = re.sub(r"\((?:page|pages|p\.)\s*[\d,\s and-]+\)", " ", sentence, flags=re.I)
+        for token in (t.strip(".,;:'\"“”") for t in re.findall(r"[^\s()]+", body)):
+            if len(token) < 3 or not re.search(r"\d", token):
+                continue
+            on = sorted(pg for pg, t in page_text.items() if token in t)
+            if on and not set(on) & cited:
+                notes.append(f"{token} is on page {', '.join(map(str, on[:3]))}, not page "
+                             f"{', '.join(map(str, sorted(cited)))}")
+    return list(dict.fromkeys(notes))
+
+
+def ask(question, document_text, model=ASSISTANT_MODEL):
+    """Answer a question about a document (text as summary.for_ai gives it) with the local AI.
+    Returns {"answer", "pages" (the pages it was shown), "partial" (not all of a long document fitted),
+    "unchecked" (numbers in the answer that are not in the document: check them), "wrong_pages" (a number or code
+    cited with the wrong page), "error"}."""
+    room = ASSISTANT_CTX - 1200   # the instructions, the question and the answer need the rest
+    parts, partial = _pick_parts(question, document_text, room)
+    shown = "\n\n".join(f"{h}\n{b}" for h, b in parts)
+    pages = sorted({int(m) for m in re.findall(r"=== Page (\d+) ===", shown)})
+    try:
+        text, _ = chat(ASK_PROMPT + "<document>\n" + shown + "\n</document>\n\nQuestion: " + question.strip(),
+                       model, max_tokens=400, temperature=0.0, num_ctx=ASSISTANT_CTX, timeout=600)
+    except RuntimeError as e:
+        return {"answer": None, "pages": pages, "partial": partial, "unchecked": [], "error": str(e)}
+    if not text:
+        return {"answer": None, "pages": pages, "partial": partial, "unchecked": [], "error": "the AI gave an empty answer"}
+    return {"answer": text, "pages": pages, "partial": partial, "unchecked": unchecked_numbers(text, shown),
+            "wrong_pages": wrong_pages(text, parts), "error": None}
+
+
 def read_page(png, model=ASSISTANT_MODEL):
     """Read a page picture (bad scan, messy handwriting) with the local AI. Returns the text, or None."""
     import cv2
@@ -307,7 +426,7 @@ def _install(spec):
     return not error
 
 
-def setup(which=tuple(SETUP)) -> bool:
+def setup(which=DEFAULT_SETUP) -> bool:
     """One-time install of the AI models into Ollama (both, or the ones named). True when all are ready."""
     if not _program():
         print("Ollama is not installed. On a Mac:  brew install ollama   (other computers: https://ollama.com/download)")
@@ -321,7 +440,7 @@ def setup(which=tuple(SETUP)) -> bool:
 if __name__ == "__main__":
     args = sys.argv[1:]
     if "--setup" in args:
-        chosen = [a for a in args if a in SETUP] or list(SETUP)
+        chosen = [a for a in args if a in SETUP] or list(DEFAULT_SETUP)
         sys.exit(0 if setup(chosen) else 1)
     for name, spec in SETUP.items():
         print(f"{name:12} {status(spec['model'])[1]}")

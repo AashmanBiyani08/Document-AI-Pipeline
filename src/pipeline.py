@@ -87,6 +87,11 @@ def png_bytes(gray):
     return cv2.imencode(".png", gray)[1].tobytes()
 
 
+def jpg_bytes(gray, quality=80):
+    """A small copy of a grey picture, for showing it (not for reading it): about a tenth of the PNG size."""
+    return cv2.imencode(".jpg", gray, [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
+
+
 # ------------------------------------------------------------------ 2. SORT
 
 SCRIPTS = {"Devanagari": (0x0900, 0x097F), "Tamil": (0x0B80, 0x0BFF), "Chinese": (0x4E00, 0x9FFF)}
@@ -675,7 +680,9 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
             "words": sum(len(ln["text"].split()) for ln in lines), "steps": steps, "quality": quality,
             "tilt_fixed_deg": round(prep["tilt"], 2), "turned_deg": prep["turn"],
             "timings": {k: round(v, 2) for k, v in timings.items()}, "_cleaned_png": png_bytes(prep["bw"]),
-            "_router_outcome": outcome}
+            # the straightened grey picture (same size as the cleaned one, so the OCR boxes fit it too): on photos
+            # the black-and-white clean-up can turn a shadow solid black, and PaddleOCR reads the grey one anyway
+            "_gray_jpg": jpg_bytes(prep["gray"]), "_router_outcome": outcome}
 
 
 # ------------------------------------------------------------------ 5. LANGUAGE
@@ -764,8 +771,17 @@ def final_segments(result):
             if segs and words and len(words & known) / len(words) > 0.6:
                 continue  # already read exactly from the PDF itself
             segs.append({"text": text, "source": " + ".join(dict.fromkeys(ln["source"] for ln in row)),
-                         "conf": round(float(np.mean([ln["conf"] for ln in row])), 1)})
+                         "conf": round(float(np.mean([ln["conf"] for ln in row])), 1), "box": row_box(row)})
     return segs
+
+
+def row_box(row):
+    """The box around a row of OCR pieces, in the cleaned picture's pixels (step 7b writes there), or None when
+    none of them has a position (lines read by the local AI)."""
+    boxes = [ln["box"] for ln in row if ln.get("box") and ln["box"][2] > ln["box"][0] and ln["box"][3] > ln["box"][1]]
+    if not boxes:
+        return None
+    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
 
 # ------------------------------------------------------------------ the whole chain for one page

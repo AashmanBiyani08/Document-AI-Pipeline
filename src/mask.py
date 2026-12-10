@@ -197,7 +197,9 @@ def mask_pdf(data, filename, results):
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                                   text=pymupdf.PDF_REDACT_TEXT_REMOVE)
         elif r.get("ocr") and r["ocr"].get("_cleaned_png"):
-            pix = pymupdf.Pixmap(r["ocr"]["_cleaned_png"])
+            # the straightened grey picture if it was kept (same pixels as the cleaned one): on a photo the
+            # black-and-white clean-up can turn a shadow solid black
+            pix = pymupdf.Pixmap(r["ocr"].get("_gray_jpg") or r["ocr"]["_cleaned_png"])
             hits = []
             for f in found:
                 boxes = _boxes_in_lines(f["value"], r["ocr"]["lines"])

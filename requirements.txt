@@ -9,3 +9,4 @@ opencv-contrib-python==4.10.0.84
 scikit-learn==1.9.1
 streamlit==1.67.0
 langdetect==1.0.9
+openpyxl==3.1.5        # Excel download (src/export.py)

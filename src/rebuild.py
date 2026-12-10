@@ -18,7 +18,10 @@ that line stays in the original language and is listed. Repeating headers and fo
 Known limit: Hindi and Tamil written this way look right, but text copied out of the new PDF can come out garbled
 (the same font problem as some original Indian PDFs, see pipeline.garbled_share).
 
-Scanned pages and photos are kept as they are for now: writing onto a picture is step 7b.
+Scanned pages and photos (step 7b): the page becomes the straightened picture the OCR read. Each changed line is
+painted over with the paper's own shade (sampled just around it) and the translation is written in its place, in the
+text's own shade and about the original letter height, as real text that can be selected. Lines read by the local AI
+have no position and stay as they are; so do amounts, dates and IDs, as on digital pages.
 
 From the terminal (needs the local AI, see local_ai.py):
     python src/rebuild.py sample_02.pdf --to hi     -> output/translated/sample_02_hi.pdf
@@ -231,7 +234,7 @@ def plan_page(page, result, translation, translator=None, target=None):
             skipped.append(f"“{p['text'][:40]}…”: left in the original language ({p['flag']})")
             continue
         if any(segs[i]["source"] != "PDF text" for i in p["segments"]):
-            skipped.append(f"“{p['text'][:40]}…”: read from a picture (writing on pictures is step 7b)")
+            skipped.append(f"“{p['text'][:40]}…”: inside a picture on a digital page, left as it is")
             continue
         mine = where(p["text"], [segs[i].get("bbox") for i in p["segments"]])
         if not mine:
@@ -298,6 +301,136 @@ def write_page(page, jobs, lines, scratch):
     return notes
 
 
+# ------------------------------------------------------------------ 3b. a scanned page or a photo (step 7b)
+
+INK_CONTRAST = 60    # text darker than the paper by less than this (0-255) is not trusted as the ink colour
+ROW_TO_FONT = 1.2    # an OCR row box is about 1.2 x the font size high (letters with tails, plus a little room)
+
+
+def _scan_rows(r):
+    """Each OCR segment's place in the cleaned picture's pixels: {segment index: (row box, [(piece text, piece box)])}
+    (a row's pieces are what OCR read apart on that row, e.g. a table's cells). Segments are matched to the OCR rows
+    by their text, so older saved results (no boxes in their segments) work too."""
+    by_text = {}   # text -> its rows in reading order: a line printed twice is matched to its own copy
+    for row in P.rows_of((r.get("ocr") or {}).get("lines") or []):
+        box = P.row_box(row)
+        if box:
+            pieces = [(ln["text"], ln["box"]) for ln in row if ln.get("box") and ln["box"][2] > ln["box"][0]]
+            by_text.setdefault("  ".join(ln["text"] for ln in row), []).append((box, pieces))
+    out = {}
+    for i, sg in enumerate(r.get("segments", [])):
+        if sg.get("source") != "PDF text" and by_text.get(sg["text"]):
+            out[i] = by_text[sg["text"]].pop(0)
+    return out
+
+
+def _paper_and_ink(gray, box):
+    """The paper's grey around a box (median of a thin ring outside it) and the text's grey inside it (its darkest
+    tenth), as 0xRRGGBB colours. Text too close to the paper's shade is written dark grey instead."""
+    import numpy as np
+    h, w = gray.shape
+    x0, y0, x1, y1 = (int(v) for v in box)
+    pad = max(3, (y1 - y0) // 4)
+    X0, Y0, X1, Y1 = max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+    outer = gray[Y0:Y1, X0:X1].astype(int)
+    inner = gray[max(0, y0):min(h, y1), max(0, x0):min(w, x1)].astype(int)
+    mask = np.ones(outer.shape, bool)
+    mask[max(0, y0) - Y0:min(h, y1) - Y0, max(0, x0) - X0:min(w, x1) - X0] = False
+    paper = int(np.median(outer[mask])) if mask.any() else 255
+    ink = int(np.percentile(inner, 10)) if inner.size else 0
+    if paper - ink < INK_CONTRAST:
+        ink = 40
+    return paper * 0x010101, ink * 0x010101
+
+
+def rebuild_scan(page, result, translation, scratch, translator=None, target=None):
+    """Write the translation onto a scanned page or photo: on the straightened picture the OCR read, each changed
+    line is painted over with the paper's own shade and the translation is written in its place (as real text, so
+    it can be selected and searched). A row that OCR read in separate pieces (a table row, a form line) is translated
+    piece by piece with the translator, so each cell stays in its own place and numbers stay untouched. The picture
+    then replaces the page. Returns (parts written, skipped, notes)."""
+    import statistics
+
+    import cv2
+    import numpy as np
+    ocr = result.get("ocr") or {}
+    picture = ocr.get("_gray_jpg") or ocr.get("_cleaned_png")
+    if not picture:
+        return 0, ["no picture of the page was kept (run the file again)"], []
+    gray = cv2.imdecode(np.frombuffer(picture, np.uint8), cv2.IMREAD_GRAYSCALE)
+    rows = _scan_rows(result)
+    jobs, pieces, skipped, notes = [], [], [], []   # jobs: (text, [boxes], original); pieces: (text, box)
+    for p in translation["parts"] if translation else []:
+        if p["translation"] is None or p["translation"].strip() == p["text"].strip():
+            continue
+        mine = [rows.get(i) for i in p["segments"]]
+        if not mine or any(m is None for m in mine):
+            skipped.append(f"“{p['text'][:40]}…”: no position on the picture (read by the local AI)")
+            continue
+        if translator and len(mine) == 1 and len(mine[0][1]) > 1 and p["how"] != "corrected by a person":
+            pieces += [pc for pc in mine[0][1] if not no_words(pc[0])]   # a table row: cell by cell
+            continue
+        if p.get("flag") and "number" in p["flag"]:
+            skipped.append(f"“{p['text'][:40]}…”: left in the original language ({p['flag']})")
+            continue
+        jobs.append((p["translation"], [m[0] for m in mine], p["text"]))
+    if pieces:
+        texts = list(dict.fromkeys(t for t, _ in pieces))
+        done = translator.translate_page({"segments": [{"text": t, "source": "PDF text"} for t in texts],
+                                          "languages": result.get("languages", [])}, target)
+        said = {}
+        for q in done["parts"]:
+            if q.get("flag") and "number" in q["flag"]:
+                skipped.append(f"“{q['text'][:40]}…”: left in the original language ({q['flag']})")
+            elif q["translation"] and q["translation"].strip() != q["text"].strip():
+                said[q["text"]] = q["translation"]
+        jobs += [(said[t], [b], t) for t, b in pieces if t in said]
+    if not jobs:
+        return 0, skipped, notes
+
+    pic = pymupdf.open()
+    pp = pic.new_page(width=gray.shape[1], height=gray.shape[0])   # 1 picture pixel = 1 point on this page
+    pp.insert_image(pp.rect, stream=picture)
+    all_boxes = [pymupdf.Rect(b) for b, _ in rows.values()]
+    body = statistics.median(b.height for b in all_boxes)   # the usual line height on this page
+    looks = []
+    for text, mine, _ in jobs:   # first paint over every changed line, so no translation is drawn under a later cover
+        colours = [_paper_and_ink(gray, b) for b in mine]
+        for b, (paper, _) in zip(mine, colours):
+            pp.draw_rect(pymupdf.Rect(b) + (-2, -2, 2, 2), color=None, fill=[((paper >> 16) & 255) / 255] * 3)
+        h = statistics.median(b[3] - b[1] for b in mine)
+        h = body if abs(h - body) <= 0.3 * body else h   # ordinary lines share one size; headings keep their own
+        looks.append({"size": max(6.0, h / ROW_TO_FONT), "color": min(c[1] for c in colours), "serif": False,
+                      "bold": False})
+    for (text, mine, original), style in zip(jobs, looks):
+        rect = pymupdf.Rect(mine[0])
+        for b in mine[1:]:
+            rect |= b
+        wrap = len(mine) == 1 or len(text.splitlines()) != len(mine)
+        html_text = as_html(tidy(text, original) if len(mine) == 1 else text, wrap)
+        if len(mine) == 1:
+            rect = tall_enough(rect, style)
+        own = {tuple(b) for b in mine}
+        others = [b for b in all_boxes if tuple(b) not in own and not b.intersects(rect)]
+        target, scale = rect, fit(html_text, rect, style, scratch)
+        if scale < GOOD_SCALE:
+            wider = room(rect, others, pp.rect, 6.0)
+            if wider != rect:
+                wider_scale = fit(html_text, wider, style, scratch)
+                if wider_scale > scale:
+                    target, scale = wider, wider_scale
+        spare, used = pp.insert_htmlbox(target, html_text, css=css_of(style))
+        if spare < 0 or used < SMALL_SCALE:
+            notes.append(f"“{text.strip()[:40]}…”: much longer than the original, written at {used:.0%} of the "
+                         "original size - check it by eye")
+    # the old page content goes completely, and the picture page (with real text on it) takes its place
+    page.add_redact_annot(page.rect, fill=(1, 1, 1))
+    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_REMOVE,
+                          graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED, text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    page.show_pdf_page(page.rect, pic, 0, keep_proportion=True)
+    return len(jobs), skipped, notes
+
+
 # ------------------------------------------------------------------ 4. the whole document
 
 def rebuild(data, filename, results, translations, translator=None, target=None):
@@ -311,9 +444,18 @@ def rebuild(data, filename, results, translations, translator=None, target=None)
     for r in results:
         page = doc[r["page"] - 1]
         tr = translations.get(r["page"])
-        if r["type"] in ("scanned", "image", "blank", "error") or r["signals"].get("garbled_share", 0) > 0.05:
+        if r["type"] in ("scanned", "image"):   # the whole page is a picture: step 7b
+            written, skipped, notes = rebuild_scan(page, r, tr, scratch, translator, target)
+            if not written:
+                report["kept_pages"].append(f"page {r['page']}: kept as it is (nothing on the picture to change)")
+            report["parts_written"] += written
+            report["pages_rebuilt"] += bool(written)
+            report["skipped"] += [f"page {r['page']}: {s_}" for s_ in skipped]
+            report["notes"] += [f"page {r['page']}: {n_}" for n_ in notes]
+            continue
+        if r["type"] in ("blank", "error") or r["signals"].get("garbled_share", 0) > 0.05:
             why = {"blank": "blank page", "error": "the page could not be read"}.get(
-                r["type"], "text on a picture (writing on pictures is step 7b)")
+                r["type"], "its letters are stored garbled in the PDF")
             report["kept_pages"].append(f"page {r['page']}: kept as it is ({why})")
             continue
         if page.rotation:

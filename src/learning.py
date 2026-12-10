@@ -323,8 +323,11 @@ class Learner:
             return None
         for r in results:
             png = DATA / "cache" / f"{key}_p{r['page']}.png"
+            jpg = DATA / "cache" / f"{key}_p{r['page']}_gray.jpg"
             if r.get("ocr") and png.exists():
                 r["ocr"]["_cleaned_png"] = png.read_bytes()
+            if r.get("ocr") and jpg.exists():  # (saved since 1.7; older cache entries have only the cleaned one)
+                r["ocr"]["_gray_jpg"] = jpg.read_bytes()
         return results
 
     def cache_put(self, key, results):
@@ -333,6 +336,8 @@ class Learner:
         for r in results:  # the pictures first: a results file only appears once everything it needs is saved
             if r.get("ocr") and r["ocr"].get("_cleaned_png"):
                 write_whole(DATA / "cache" / f"{key}_p{r['page']}.png", r["ocr"]["_cleaned_png"])
+            if r.get("ocr") and r["ocr"].get("_gray_jpg"):
+                write_whole(DATA / "cache" / f"{key}_p{r['page']}_gray.jpg", r["ocr"]["_gray_jpg"])
         write_whole(DATA / "cache" / f"{key}.json", json.dumps(P.to_json_ready(results), ensure_ascii=False))
 
     def log(self, filename, results, settings):

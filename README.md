@@ -1,13 +1,15 @@
 # Document AI pipeline (internship project)
 
 Takes PDFs and images, sorts every page (text / table / scanned / mixed / image / blank), pulls out the text and
-tables with the right tool, reads scans and photos with an OCR "ladder", works out the language, learns from
-corrections, summarises the document and translates it. All of it runs on your own computer, free, including the
-AI models. Rebuilding the translated document in its original layout comes next (Phase 3).
+tables with the right tool, reads scans and photos with an OCR "ladder" (ruled tables in scans too), works out the
+language, learns from corrections, summarises the document, finds its main fields, hides personal data and
+translates it, then writes the translation back into the page in the original layout. All of it runs on your own
+computer, free, including the AI models.
 
 **Try it online, nothing to install:** https://document-ai-pipeline.streamlit.app (demo mode: uploaded files are not stored; up to 10 pages per file; please use test documents only)
 
-Project plan (goals, timeline, targets): `Plan.docx` · Every decision, with the numbers behind it: `notes/decision_log.md`
+Project plan (goals, timeline, targets): `Plan.docx` · Every decision, with the numbers behind it: `notes/decision_log.md` ·
+Final test results, speed, cost and where it still fails: `notes/results.md` · Demo video script: `notes/demo_script.md`
 
 ## How it works (one page)
 ```
@@ -16,11 +18,16 @@ PDF / image ─▶ 1 Intake ─▶ 2 Sort page ─┬─ text / table ─▶ rea
                                         │      Tesseract ─(unsure, or part of the page unread)─▶ PaddleOCR
                                         │      ─(unsure lines)─▶ TrOCR handwriting
                                         │      ─(optional)─▶ local AI re-reads the page ─▶ flag for a person
+                                        │      ruled tables: OpenCV finds the grid, each word read goes in its cell
                                         └─ mixed ─▶ both
-            ─▶ final text per page (each line tagged with its source) ─▶ language ─▶ JSON / summary
+            ─▶ final text per page (each line tagged with its source) ─▶ language ─▶ JSON / summary / main fields
 Reading order: two columns of running text are read left column first; a header or footer repeated on most pages of a
 document (3+ pages) is set aside, not mixed into each page's text
             ─▶ translate (optional, local AI: skip same-language text, reuse saved translations, check every number)
+            ─▶ translated PDF in the original layout: text removed and rewritten in the same boxes; on scans and on
+               pictures, the old writing painted over with the paper's colour; the screen numbers each part on both pages
+Also: hide personal data (Aadhaar, PAN, phone, bank, e-mail) in a copy · Excel / Word export · a heatmap of how sure
+each line is · compare two documents · ask your document (local AI) · pictures saved with their place · dashboard
 Learning: corrections → word fixes + retrained sorter (each can be taken back with "forget" in the sidebar) · OCR outcomes → router that skips Tesseract on hard pages
 Speed: on a computer 4 pages are read (OCR) at the same time, in threads; PDF work and learning stay in one thread
 ```
@@ -35,6 +42,15 @@ Speed: on a computer 4 pages are read (OCR) at the same time, in threads; PDF wo
 | `src/summary.py` | quick summary without AI (keyword clues, patterns, most-used words) |
 | `src/local_ai.py` | the local AI models (through Ollama): setup, AI summary, re-reading hard pages |
 | `src/translate.py` | translation (step 6), with the local AI |
+| `src/rebuild.py` | the translated PDF in the original layout (step 7) |
+| `src/fields.py` | the main fields of invoices, bank statements and lorry receipts (bilty), with checks |
+| `src/mask.py` | finds personal data and hides it (text and a PDF copy) |
+| `src/export.py` | results as Excel (.xlsx) and Word (.docx) |
+| `src/heatmap.py` | the page coloured by how sure each line is |
+| `src/compare.py` | two documents side by side: fields, GSTINs, lines only in one |
+| `src/pictures.py` | the pictures inside a PDF (logos, stamps, photos), with their place |
+| `src/dashboard.py` | totals of everything processed: pages by type and tool, time, cost, typing time saved |
+| `src/evaluate.py` | the final test: every measure in the plan against answer keys |
 | `src/app.py` | demo screen (Streamlit) |
 | `src/batch.py` | process a whole folder |
 | `src/benchmark.py` | scores each OCR route against the answer keys |
@@ -51,6 +67,15 @@ The terminal line should start with `(.venv)`. If not: `source .venv/bin/activat
 | A whole folder | `python src/batch.py "path/to/folder"` (default: the samples) · add `--translate en` to translate too · `--mode Tesseract` or `--mode PaddleOCR` picks the OCR for scans · a file that can't be opened is skipped |
 | Translate one file | `python src/translate.py sample_12.pdf` · into another language: `--to hi` |
 | Set up the local AI (once) | `python src/local_ai.py --setup` · are the models ready: `python src/local_ai.py` |
+| Translated PDF (original layout) | `python src/rebuild.py sample_02.pdf --to hi` → `output/translated/` (needs the local AI) |
+| Hide personal data | `python src/mask.py sample_19.pdf` → `output/masked/` (or `batch.py FOLDER --mask`) |
+| Main fields | `python src/fields.py samples/sample_04.pdf` · how many are right on the samples: `python src/fields.py --score` |
+| Excel and Word | `python src/export.py samples/sample_04.pdf` → `output/export/` (or `batch.py FOLDER --export`) |
+| Heatmap | `python src/heatmap.py samples/sample_08.pdf` → `output/heatmap/` |
+| Compare two files | `python src/compare.py samples/sample_04.pdf samples/sample_08.pdf` |
+| Save the pictures | `python src/pictures.py samples/sample_15.pdf` → `output/pictures/` |
+| Dashboard totals | `python src/dashboard.py` · add your typing speed (words a minute) to see the typing time saved, e.g. `python src/dashboard.py WPM` |
+| Final test (all measures) | `python src/evaluate.py` (about 3 minutes; `--quick`: the 20 samples only) → `output/evaluation.json` |
 | Score the OCR | `python src/benchmark.py` |
 | Let it practise / retrain | `python src/learning.py --practice` · show what it learned: `python src/learning.py` |
 | Check all tools | `python src/check_tools.py` |
@@ -100,8 +125,8 @@ and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online i
 - uploaded files are processed and never stored; visitors cannot teach the system (no one changes results for others);
 - up to 10 pages and 25 MB per file;
 - the TrOCR handwriting model is left out (memory limit of the free host); PaddleOCR still reads handwriting;
-- the local AI (translation, AI summary, re-reading hard pages) is switched off: its models need a few GB of
-  memory, more than the free host has;
+- the local AI (translation and the translated PDF, AI summary, ask your document, re-reading hard pages) is
+  switched off: its models need a few GB of memory, more than the free host has;
 - it sleeps after 12 hours without visitors; anyone opening the link can wake it (takes a minute or two).
 
 ## Share it with every feature (a link from your laptop)

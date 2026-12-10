@@ -257,7 +257,7 @@ def _lines(results):
         for t in r.get("tables", []):
             for row in t["rows"]:
                 if any(c for c in row):
-                    yield r["page"], " | ".join(c or "" for c in row), False
+                    yield r["page"], " | ".join(c or "" for c in row), t.get("from") == "scan"
 
 
 def _candidates(lines, names):
@@ -602,17 +602,19 @@ def _squash(s):
     return "".join(ch for ch in s.upper() if ch.isalnum() or unicodedata.category(ch).startswith("M"))
 
 
-def score(folder, key_path):
+def score(folder, key_path, results_for=None, show=print):
     """Compare the fields found in each file of `folder` with an answer key {file: {field: value}}. A value is
     right when it is the same apart from spaces, punctuation and capitals; close when it is a letter or two off.
-    Answer-key values marked '(unsure)' (handwriting the key's author could not read for sure) are not scored."""
+    Answer-key values marked '(unsure)' (handwriting the key's author could not read for sure) are not scored.
+    results_for(name): results already read (evaluate.py), instead of reading the file again."""
     from summary import summarize
     key = json.loads(Path(key_path).read_text(encoding="utf-8"))
     counts = Counter()
     for name, want in key.items():
         if name.startswith("_"):
             continue
-        found = summarize(_process(Path(folder) / name), name)["fields"]
+        results = results_for(name) if results_for else _process(Path(folder) / name)
+        found = summarize(results, name)["fields"]
         got = {}
         for f in found:
             got.setdefault(f["field"].replace(" (letterhead)", ""), f["value"])
@@ -625,9 +627,9 @@ def score(folder, key_path):
                        "close" if SequenceMatcher(None, _squash(g), _squash(value)).ratio() >= 0.85 else "wrong")
             counts[verdict] += 1
             if verdict != "right":
-                print(f"  {verdict:<8} {name}  {field}: found {g!r}, answer key {value!r}")
+                show(f"  {verdict:<8} {name}  {field}: found {g!r}, answer key {value!r}")
     n = sum(counts[k] for k in ("right", "close", "wrong", "missing"))
-    print(f"\n{counts['right']} of {n} fields right ({100 * counts['right'] / max(1, n):.0f}%), {counts['close']} close "
+    show(f"\n{counts['right']} of {n} fields right ({100 * counts['right'] / max(1, n):.0f}%), {counts['close']} close "
           f"(a letter or two off), {counts['wrong']} wrong, {counts['missing']} not found"
           + (f"; {counts['unsure']} unsure answer-key values not scored" if counts["unsure"] else ""))
     return counts

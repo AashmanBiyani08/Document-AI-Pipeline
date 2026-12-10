@@ -3,7 +3,8 @@ translate.py - step 6: translate every page with a local AI model (free, private
 
 How a page is translated:
   1. Parts    - the page's final text is cut into parts: a PDF paragraph, or a line of a scan. Lines of a scan
-                that belong to one paragraph are joined first, so the model sees whole sentences.
+                that belong to one paragraph (a line that runs on, with the next line just below it) are joined first,
+                so the model sees whole sentences.
   2. Skip     - parts already in the target language, and parts with no words (numbers, amounts, dates, codes),
                 are kept exactly as they are: no AI needed, no time spent.
   3. Reuse    - every good translation is saved in data/translations.jsonl, so the same text is never translated
@@ -52,6 +53,8 @@ PROMPT = ("You are a professional {sl} ({sc}) to {tl} ({tc}) translator. Your go
 SENTENCE_END = tuple(".।?!:;。！？")
 LONG_LINE = 8          # words; a scan line this long that doesn't end a sentence continues on the next line
 MAX_PART = 1200        # characters; longer paragraphs are cut, so one request never gets huge
+JOIN_GAP = 1.0         # line heights: a scan line that continues a paragraph starts at most this far below the last
+LONE_MARKS = re.compile(r"^(?:[.,·*|'`]+\s+)+|(?:\s+[.,·*|'`…]+)+$")   # specks OCR read as marks, alone at an end
 CODE = re.compile(r"^[\w./@:+#%₹$€£-]*\d[\w./@:+#%₹$€£-]*$")  # one word containing a digit: ID, amount, date
 WORKERS = 4            # parts translated at the same time (local_ai.start lets Ollama answer 4 at once)
 
@@ -60,21 +63,36 @@ def name(code):
     return LANGS.get(code, (code, code))[0]
 
 
+def runs_on(a, b):
+    """Whether scan line b can carry on line a's paragraph by where the two sit: b starts just below a (at most
+    JOIN_GAP line heights lower) and they overlap side to side (same column, same picture). Lines without a box
+    (results saved by older versions) are judged by their words alone."""
+    if not (a.get("box") and b.get("box")):
+        return True
+    (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = a["box"], b["box"]
+    h = max(1, ay1 - ay0)
+    return -h / 2 <= by0 - ay1 <= JOIN_GAP * h and bx0 < ax1 and bx1 > ax0
+
+
 def parts_of(segments):
-    """Cut a page's lines into parts to translate: [{"text", "segments": [line indexes]}]."""
+    """Cut a page's lines into parts to translate: [{"text", "segments": [line indexes]}]. A mark standing alone at
+    the start or end of a scan line (a speck OCR read as "." or "*") is left out of the text to translate, so it
+    neither goes into the translation nor looks like the end of a sentence."""
     parts = []
     for i, s in enumerate(segments):
-        text = s["text"].strip()
+        scan = s["source"] != "PDF text"
+        text = (LONE_MARKS.sub("", s["text"]) if scan else s["text"]).strip()
         if not text:
             continue
         prev = parts[-1] if parts else None
-        if (prev and prev["scan"] and s["source"] != "PDF text" and len(prev["text"]) < MAX_PART
-                and len(prev["last"].split()) >= LONG_LINE and not prev["last"].endswith(SENTENCE_END)):
+        if (prev and prev["scan"] and scan and len(prev["text"]) < MAX_PART
+                and len(prev["last"].split()) >= LONG_LINE and not prev["last"].endswith(SENTENCE_END)
+                and runs_on(segments[prev["segments"][-1]], s)):
             prev["text"] += " " + text   # the scan line before ran on into this one: same paragraph
             prev["segments"].append(i)
             prev["last"] = text
         else:
-            parts.append({"text": text, "segments": [i], "scan": s["source"] != "PDF text", "last": text})
+            parts.append({"text": text, "segments": [i], "scan": scan, "last": text})
     return [{"text": p["text"], "segments": p["segments"]} for p in parts]
 
 

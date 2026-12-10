@@ -33,7 +33,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.6"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.8"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -414,14 +414,16 @@ def tesseract_lines(bw, lang, psm):
     for i, word in enumerate(d["text"]):
         if word.strip() and float(d["conf"][i]) >= 0:
             key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
-            ln = lines.setdefault(key, {"words": [], "confs": [], "box": [1e9, 1e9, 0, 0]})
+            ln = lines.setdefault(key, {"words": [], "confs": [], "box": [1e9, 1e9, 0, 0], "word_boxes": []})
             ln["words"].append(word)
             ln["confs"].append(float(d["conf"][i]))
+            wb = [d["left"][i], d["top"][i], d["left"][i] + d["width"][i], d["top"][i] + d["height"][i]]
+            ln["word_boxes"].append(wb)
             b = ln["box"]
-            b[0], b[1] = min(b[0], d["left"][i]), min(b[1], d["top"][i])
-            b[2], b[3] = max(b[2], d["left"][i] + d["width"][i]), max(b[3], d["top"][i] + d["height"][i])
+            b[0], b[1], b[2], b[3] = min(b[0], wb[0]), min(b[1], wb[1]), max(b[2], wb[2]), max(b[3], wb[3])
+    # word_boxes: where each word sits (a ruled table in the scan puts words into its cells by position)
     return [{"text": " ".join(v["words"]), "conf": float(np.mean(v["confs"])), "source": "Tesseract",
-             "box": v["box"]} for v in lines.values()]
+             "box": v["box"], "word_boxes": v["word_boxes"]} for v in lines.values()]
 
 
 def run_tesseract(bw, lang):
@@ -572,6 +574,149 @@ def lines_text(lines):
     return "\n".join("  ".join(ln["text"] for ln in row) for row in rows_of(lines))
 
 
+# ------------------------------------------------------------------ 3. EXTRACT (scanned): ruled tables
+
+RULE_SHARE = 0.5   # a ruling line runs along at least half of its table; shorter strokes are underlines or letters
+
+
+def _rule_positions(profile, need):
+    """Centres of the runs of positions where the profile reaches `need` (a ruling line is a few pixels thick)."""
+    on = np.flatnonzero(profile >= need)
+    if not len(on):
+        return []
+    return [int(run.mean()) for run in np.split(on, np.flatnonzero(np.diff(on) > 1) + 1)]
+
+
+def _rules(bw):
+    """The long straight strokes of a cleaned scan, kept with a long thin opening: (horizontal, vertical) pictures."""
+    ink = 255 - bw
+    h, w = ink.shape
+    hor = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 20), 1)))
+    ver = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, h // 40))))
+    return hor, ver
+
+
+def find_grids(bw, rules=None):
+    """Ruled tables in a cleaned scan (black writing on white paper): where horizontal and vertical rules meet in
+    one block, that block is a table. Returns [(xs, ys)]: the x positions of each table's vertical rules and the y
+    positions of its horizontal rules."""
+    hor, ver = rules or _rules(bw)
+    h, w = bw.shape
+    _, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(cv2.bitwise_or(hor, ver), np.ones((5, 5), np.uint8)))
+    grids = []
+    for x, y, bw_, bh, _ in stats[1:]:
+        if bw_ < 0.2 * w or bh < 0.03 * h:
+            continue
+        ys = _rule_positions(hor[y:y + bh, x:x + bw_].sum(axis=1) / 255, RULE_SHARE * bw_)
+        xs = _rule_positions(ver[y:y + bh, x:x + bw_].sum(axis=0) / 255, RULE_SHARE * bh)
+        if len(xs) >= 3 and len(ys) >= 3:  # at least 2 rows and 2 columns
+            grids.append(([x + v for v in xs], [y + v for v in ys]))
+    return grids
+
+
+def _placed(lines):
+    """(text, box) of every word the OCR placed (Tesseract keeps a box per word), else of every line piece
+    (PaddleOCR finds each cell's writing as its own piece). Lines without a position (read by the AI) are left out."""
+    for ln in lines:
+        words = ln["text"].split()
+        if ln.get("word_boxes") and len(ln["word_boxes"]) == len(words):
+            yield from zip(words, ln["word_boxes"])
+        elif ln.get("box") and ln["box"][2] > ln["box"][0] and ln["box"][3] > ln["box"][1]:
+            yield ln["text"], ln["box"]
+
+
+# An amount can't have two decimal points: in "90.964.81" (groups of 3 digits, then 2 decimals) the earlier dots are
+# thousands commas that OCR read as dots on a faded copy. Dates (10.12.2026) and versions don't fit the pattern
+# (an IP address only if its last parts have 3, 3 and 2 digits: 10.100.200.30).
+TWO_POINTS = re.compile(r"(?<![\d.,])\d{1,3}(?:\.\d{3})+\.\d{2}(?![\d.,])")
+SPECK = re.compile(r"(?<!\S)·+(?=\S)")  # a middle dot stuck to the start of a word: a speck read as "·"
+
+
+def tidy_ocr_text(text):
+    """OCR text with impossible numbers and specks put right (the number of words never changes, so word positions
+    stay valid). Returns (text, how many fixes)."""
+    text, a = SPECK.subn("", text)
+    text, b = TWO_POINTS.subn(lambda m: m.group().replace(".", ",", m.group().count(".") - 1), text)
+    return text, a + b
+
+
+CELL_MARK = 0.3  # a mark at least this share of a cell's inside height is writing (specks and dots are smaller)
+
+
+def _cell_of(box, xs, ys):
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    i = next((k for k in range(len(ys) - 1) if ys[k] <= cy < ys[k + 1]), None)
+    j = next((k for k in range(len(xs) - 1) if xs[k] <= cx < xs[k + 1]), None)
+    return None if i is None or j is None else (i, j)
+
+
+def _without_rules(bw, rules):
+    """The cleaned scan with the table rules painted white (their blurred edges too)."""
+    out = bw.copy()
+    out[cv2.dilate(cv2.bitwise_or(*rules), np.ones((5, 5), np.uint8)) > 0] = 255
+    return out
+
+
+def _marked(clean, xs, ys, cells):
+    """Of the given cells, those holding writing: inside the cell (away from its edges), a mark at least CELL_MARK
+    as tall as the cell's inside."""
+    out = set()
+    for i, j in cells:
+        x0, x1, y0, y1 = xs[j], xs[j + 1], ys[i], ys[i + 1]
+        m = max(2, (y1 - y0) // 8)
+        inside = (clean[y0 + m:y1 - m, x0 + m:x1 - m] < 128).astype(np.uint8)
+        if inside.size:
+            _, _, stats, _ = cv2.connectedComponentsWithStats(inside)
+            if any(st[3] >= CELL_MARK * inside.shape[0] for st in stats[1:]):
+                out.add((i, j))
+    return out
+
+
+def scan_tables(bw, lines, lang=None):
+    """Each ruled table of a scan as rows of cell texts: the words the OCR read are put into the grid's cells by
+    where their middle sits, top to bottom and left to right inside a cell. "box": where the table is, in pixels.
+    With lang (a Tesseract language): cells that hold writing but got no word (a reader can take a ruled box for a
+    picture and skip it) are read again by Tesseract, on the table with its rules erased. Returns (tables, the lines
+    read again: to add to the page's text)."""
+    rules = _rules(bw)
+    placed = list(_placed(lines))
+    tables, extra, clean = [], [], None
+    for xs, ys in find_grids(bw, rules):
+        cells = {}
+        for text, box in placed:
+            c = _cell_of(box, xs, ys)
+            if c:
+                cells.setdefault(c, []).append((box[1], box[0], text))
+        filled = 0
+        if lang:
+            clean = _without_rules(bw, rules) if clean is None else clean
+            missed = _marked(clean, xs, ys, [(i, j) for i in range(len(ys) - 1) for j in range(len(xs) - 1)
+                                             if (i, j) not in cells])
+            if missed:
+                x0, y0 = int(xs[0]), int(ys[0])   # plain numbers: the results are saved as JSON
+                for ln in tesseract_lines(clean[ys[0]:ys[-1], xs[0]:xs[-1]], lang, psm=6):
+                    got = {}
+                    for word, (a, b, c_, d) in zip(ln["text"].split(), ln["word_boxes"]):
+                        box = [a + x0, b + y0, c_ + x0, d + y0]
+                        c = _cell_of(box, xs, ys)
+                        if c in missed:
+                            got.setdefault(c, []).append((word, box))
+                    for c, ws in got.items():
+                        boxes = [b for _, b in ws]
+                        extra.append({"text": " ".join(w for w, _ in ws), "conf": ln["conf"], "source": "Tesseract",
+                                      "box": [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                                              max(b[2] for b in boxes), max(b[3] for b in boxes)],
+                                      "word_boxes": boxes})
+                        cells.setdefault(c, []).extend((b[1], b[0], w) for w, b in ws)
+                filled = len([c for c in missed if c in cells])
+        if cells:
+            rows = [[" ".join(t for _, _, t in sorted(cells.get((i, j), []))) for j in range(len(xs) - 1)]
+                    for i in range(len(ys) - 1)]
+            tables.append({"bbox": None, "box": [int(xs[0]), int(ys[0]), int(xs[-1]), int(ys[-1])], "rows": rows, "reread": filled,
+                           "from": "scan"})
+    return tables, extra
+
+
 def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
     """The OCR ladder. mode: 'Auto' (ladder), 'Tesseract', 'PaddleOCR'. ai_reread: let the local AI re-read
     the page if the ladder is still unsure."""
@@ -675,7 +820,28 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
             else:
                 steps.append("the local AI could not help (kept the ladder's result)")
 
+    tidied = 0
+    for ln in lines if not ai_read else []:
+        ln["text"], k = tidy_ocr_text(ln["text"])
+        tidied += k
+    if tidied:
+        steps.append(f"{tidied} speck(s) or number(s) with two decimal points put right (\"90.964.81\" -> \"90,964.81\")")
+    tables, extra = [], []
+    if not ai_read:   # the AI's lines have no place on the page
+        try:
+            tables, extra = scan_tables(prep["bw"], lines, lang if mode in ("Auto", "Tesseract") else None)
+        except Exception as e:  # noqa: BLE001  the table finder failing must never break the page
+            steps.append(f"the table finder could not run here ({type(e).__name__})")
+    for tb in tables:
+        steps.append(f"a ruled table found ({len(tb['rows'])} rows x {len(tb['rows'][0])} columns): the words read "
+                     "are put into its cells" + (f"; {tb['reread']} cell(s) the reading had skipped were read again "
+                                                 "with the table's lines erased" if tb["reread"] else ""))
+    if extra:
+        lines = sort_lines(lines + extra)
+        conf = min(conf, page_conf(lines))
+
     return {"mode": mode, "ocr_language": LANG_NAMES.get(lang, lang), "lines": lines, "ai_read": ai_read,
+            "tables": tables, "size": [int(prep["bw"].shape[1]), int(prep["bw"].shape[0])],  # picture: width, height
             "text": lines_text(lines), "confidence": round(conf, 1),
             "words": sum(len(ln["text"].split()) for ln in lines), "steps": steps, "quality": quality,
             "tilt_fixed_deg": round(prep["tilt"], 2), "turned_deg": prep["turn"],
@@ -793,6 +959,7 @@ def start_page(page, number, ocr_lang="auto", learner=None):
     signals, tables = measure(page)
     page_type, reason = learner.sort(signals) if learner else sort_page(signals)
     result = {"page": number, "type": page_type, "reason": reason, "signals": signals,
+              "page_size": [round(page.rect.width, 1), round(page.rect.height, 1)],
               "route": [], "blocks": [], "tables": [], "ocr": None, "flags": []}
 
     if page_type in ("text", "table", "mixed"):  # pages with real text: text and ruled tables read straight from the PDF
@@ -834,6 +1001,8 @@ def finish_page(result, ocr=None, learner=None):
             if fixed:
                 ocr["text"] = lines_text(ocr["lines"])
                 result["route"].append(f"{fixed} learned word fix(es) applied")
+        if ocr.get("tables") and not result["tables"]:  # a ruled table in the picture (not already read from the PDF)
+            result["tables"] = ocr["tables"]
         if ocr.get("blank"):  # a scanned empty sheet
             page_type = result["type"] = "blank"
             result["reason"] = (f"a scanned page with almost no ink ({ocr['quality']['ink']:.2%}) and no "
@@ -960,6 +1129,8 @@ def process_pages(pages, mode="Auto", ocr_lang="auto", ai_reread=False, learner=
 
 
 RUNNING_SHARE = 0.6  # a line at the top or bottom of at least this share of the pages (and of 3) repeats
+RUNNING_EDGE = 0.15  # ... and sits in the top or bottom 15% of the page (A4 margins are about 9%): a paragraph that
+                     # happens to end several pages (in the middle of the page) is not a footer
 
 
 def drop_running_lines(results):
@@ -973,17 +1144,31 @@ def drop_running_lines(results):
     def key(text):
         return re.sub(r"\d+", "#", " ".join(text.lower().split()))
 
-    def ends(segs):  # the first 2 and last 2 lines of a page
-        return [(i, "top" if i < 2 else "bottom") for i in sorted({0, 1, len(segs) - 2, len(segs) - 1}) if 0 <= i < len(segs)]
+    def near_edge(r, seg, where):
+        """Whether a line sits in the top or bottom band of its page (pages read before 10 Dec 2026, and lines
+        without a position, were not measured: judged by their text alone, as before)."""
+        if seg.get("bbox") and r.get("page_size"):
+            y0, y1, h = seg["bbox"][1], seg["bbox"][3], r["page_size"][1]
+        elif seg.get("box") and (r.get("ocr") or {}).get("size"):
+            y0, y1, h = seg["box"][1], seg["box"][3], r["ocr"]["size"][1]
+        else:
+            return True
+        return y1 <= RUNNING_EDGE * h if where == "top" else y0 >= (1 - RUNNING_EDGE) * h
+
+    def ends(r):  # the first 2 and last 2 lines of a page, if they sit near the top or bottom edge
+        segs = r["segments"]
+        return [(i, w) for i, w in ((i, "top" if i < 2 else "bottom")
+                                    for i in sorted({0, 1, len(segs) - 2, len(segs) - 1}) if 0 <= i < len(segs))
+                if near_edge(r, segs[i], w)]
 
     seen = {}
     for r in pages:
-        for k in {key(r["segments"][i]["text"]) for i, _ in ends(r["segments"])}:
+        for k in {key(r["segments"][i]["text"]) for i, _ in ends(r)}:
             seen[k] = seen.get(k, 0) + 1
     running = {k for k, n in seen.items() if n >= max(3, RUNNING_SHARE * len(pages)) and re.search(r"[^\W\d_]", k)}
     for r in pages if running else []:
         segs = r["segments"]
-        out = {i: where for i, where in ends(segs) if key(segs[i]["text"]) in running}
+        out = {i: where for i, where in ends(r) if key(segs[i]["text"]) in running}
         if out and len(out) < len(segs):  # never empties a page
             r["running"] = [{"text": segs[i]["text"], "where": where, "bbox": segs[i].get("bbox")}
                             for i, where in sorted(out.items())]

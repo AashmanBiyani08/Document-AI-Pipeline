@@ -103,7 +103,7 @@ def main():
                 "\n\n".join(f"=== Page {r['page']} ===\n{r['translation']['text']}" for r in results), encoding="utf-8")
             pdf, _ = RB.rebuild(data, f.name, results, {r["page"]: r["translation"] for r in results}, translator, target)
             (OUT / f"{f.stem}.{target}.pdf").write_bytes(pdf)
-        (OUT / f"{f.stem}.json").write_text(json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=1),
+        (OUT / f"{f.stem}.json").write_text(json.dumps(P.results_file(results, f.name), ensure_ascii=False, indent=1),
                                             encoding="utf-8")
         flagged = [r["page"] for r in results if r["flags"] and r["type"] != "blank"]
         sm = S.summarize(results, f.name)

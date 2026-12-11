@@ -179,10 +179,14 @@ def show_rebuilt(tr_pages, target, stem):
     if not built:
         return
     rep, out_name = built["report"], f"{stem}_{target}.pdf"
-    st.success(f"{rep['parts_written']} part(s) written into {rep['pages_rebuilt']} page(s).")
+    if rep["parts_written"]:
+        st.success(f"{rep['parts_written']} part(s) written into {rep['pages_rebuilt']} page(s).")
+    else:
+        st.warning("Nothing could be written into the pages, so this PDF is the same as the original. "
+                   "The reasons are listed below.")
     left = rep["kept_pages"] + rep["skipped"] + rep["notes"]
     if left:
-        with st.expander(f"Left as they were, or worth a look ({len(left)})"):
+        with st.expander(f"Left as they were, or worth a look ({len(left)})", expanded=not rep["parts_written"]):
             st.markdown("\n".join(f"- {x}" for x in left))
     st.download_button("⬇ Translated PDF (same layout)", built["pdf"], file_name=out_name, mime="application/pdf")
     n = len(results)
@@ -659,8 +663,11 @@ m[4].metric("Processing time", f"{run_time(results):.1f} s",
             help="From start to end. On a computer 4 pages are read at the same time, so the pages' own times "
                  "(in the overview) add up to more than this.")
 
+# key + on_change: the open tab is remembered, so a button inside a tab (Translate, Quick summary...) doesn't send the
+# screen back to the first tab when the app runs again
 tab_overview, tab_pages, tab_summary, tab_translation, tab_compare, tab_dash = st.tabs(
-    ["📋 Overview", "📄 Pages", "📝 Summary", "🌐 Translation", "🔀 Compare", "📊 Dashboard"])
+    ["📋 Overview", "📄 Pages", "📝 Summary", "🌐 Translation", "🔀 Compare", "📊 Dashboard"],
+    key="main_tabs", on_change="rerun")
 
 with tab_compare:
     show_compare(results, name)
@@ -676,7 +683,7 @@ with tab_overview:
         "Time (s)": st.column_config.NumberColumn("Time (s)", format="%.1f")})
     dl = st.columns(4)
     dl[0].download_button("⬇ Download results (JSON)",
-                          json.dumps(P.to_json_ready(results), ensure_ascii=False, indent=2),
+                          json.dumps(P.results_file(results, name), ensure_ascii=False, indent=2),
                           file_name=Path(name).stem + "_results.json", mime="application/json", width="stretch",
                           help="Everything the pipeline found: page types, text with its source, tables, languages, "
                                "confidence and flags.")
@@ -796,7 +803,9 @@ with tab_translation:
         tr_ok, tr_msg = LAI.status()
         (st.caption if tr_ok else st.warning)(tr_msg)
     tc = st.columns([1, 1, 2], vertical_alignment="bottom")
-    target = tc[0].selectbox("Translate into", T.TARGETS, format_func=T.name, disabled=not tr_ok)
+    langs = {c for r in results for c in r.get("languages", [])}   # first offered: a language it isn't all in
+    first = next((k for k, t in enumerate(T.TARGETS) if langs != {t}), 0)
+    target = tc[0].selectbox("Translate into", T.TARGETS, index=first, format_func=T.name, disabled=not tr_ok)
     translate_now = tc[1].button("🌐 Translate", type="primary", width="stretch", disabled=not tr_ok)
     tc[2].caption("Text already in that language, and numbers or codes, are kept as they are. Every number is "
                   "checked after translation. The first page takes a few seconds longer while the model loads.")
@@ -830,7 +839,7 @@ with tab_translation:
                               file_name=f"{stem}_{target}.txt", mime="text/plain")
         with_tr = [dict(r, translation=tr_pages.get(r["page"])) for r in results]
         dl[1].download_button("⬇ Full results (JSON)",
-                              json.dumps(P.to_json_ready(with_tr), ensure_ascii=False, indent=2),
+                              json.dumps(P.results_file(with_tr, name), ensure_ascii=False, indent=2),
                               file_name=f"{stem}_results_{target}.json", mime="application/json",
                               help="Everything the pipeline found, with the translation added to each page.")
         show_rebuilt(tr_pages, target, stem)
@@ -939,7 +948,8 @@ def show_page(r):
 
         if r["type"] not in TYPES:  # a page that could not be read: nothing to correct
             return
-        with st.expander("✏️ Teach the system (correct this page)"):
+        taught = st.session_state.pop(f"taught_{run_id}_{r['page']}", None)   # just saved: shown open, with the result
+        with st.expander("✏️ Teach the system (correct this page)", expanded=bool(taught)):
             if learner.readonly:
                 st.caption("Switched off for visitors (online demo and shared link), so one visitor can't change "
                            "results for everyone else. It works in the owner's own copy.")
@@ -947,9 +957,12 @@ def show_page(r):
                 new_type = st.selectbox("Correct page type", TYPES, index=TYPES.index(r["type"]))
                 new_text = st.text_area("Correct text (fix any wrong words)", r["final_text"], height=220)
                 if st.form_submit_button("Save correction", type="primary", disabled=learner.readonly):
-                    for msg in learner.save_feedback(name, r, new_type, new_text):
-                        st.success(msg)
-                    st.caption("Run the pipeline again to see it applied.")
+                    st.session_state[f"taught_{run_id}_{r['page']}"] = learner.save_feedback(name, r, new_type, new_text)
+                    st.rerun()   # the sidebar is drawn before this form: a fresh run lists the correction there at once
+            for msg in taught or []:
+                st.success(msg)
+            if taught:
+                st.caption("Run the pipeline again to see it applied.")
 
 
 def page_label(r):
@@ -958,7 +971,8 @@ def page_label(r):
 
 with tab_pages:
     if len(results) <= 8:  # a short document: one tab per page
-        for tab, r in zip(st.tabs([page_label(r) for r in results]), results):
+        for tab, r in zip(st.tabs([page_label(r) for r in results], key=f"page_tabs_{run_id}", on_change="rerun"),
+                          results):
             with tab:
                 show_page(r)
     else:  # a long document: show one page at a time (50 tabs would make the screen slow to draw and to use)

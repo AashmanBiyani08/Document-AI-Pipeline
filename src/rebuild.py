@@ -16,7 +16,8 @@ Parts that need no translation (numbers, codes, text already in that language) a
 exactly as in the original. A translation that lost a number ("Page 1 of 4" -> "first page of 4") is not written:
 that line stays in the original language and is listed. Repeating headers and footers are translated too.
 Known limit: Hindi and Tamil written this way look right, but text copied out of the new PDF can come out garbled
-(the same font problem as some original Indian PDFs, see pipeline.garbled_share).
+(the same font problem as some original Indian PDFs, see pipeline.garbled_share). A page whose own letters are
+stored garbled was read with OCR, so it is rebuilt like a scan (step 7b): from the picture the OCR read.
 
 Text inside pictures on a digital page (a brochure's banner): each changed line is painted over with the colour
 around it and the translation written there in the text's colour; logos and photos stay as they are.
@@ -50,7 +51,10 @@ PROSE_FILL = 0.75    # lines of running text reach at least 75% of the paragraph
 PROSE_WORDS = 5      # ... and hold at least 5 words (or 12 Chinese characters): "Bill to: Brightwave Logistics" over
 PROSE_CJK = 12       #     "Date: 14-10-2026" is two separate lines, not one sentence wrapped
 LINE_HEIGHT = 1.4    # a one-line box gets at least 1.4 x the font size in height (its letters' box is tighter)
+SAME_SIZE = 0.3      # scanned rows whose heights differ by more than 30% are in different letter sizes (a heading)
 ENDS = ".।。!?！？"     # a full stop the AI adds to a heading or label that had none is taken off
+BY_PERSON = ("corrected by a person", "reused: a person's correction")   # translate.py's labels for a person's own
+#                                                                          translation: typed now, or saved earlier
 
 
 # ------------------------------------------------------------------ 1. where the text is, and how it looks
@@ -245,7 +249,7 @@ def plan_page(page, result, translation, translator=None, target=None):
             continue
         if len(mine) == 1 or is_prose(mine):
             whole(p["translation"], p["text"], mine)
-        elif translator and p["how"] != "corrected by a person":
+        elif translator and p["how"] not in BY_PERSON:   # a person's own translation is written as it is
             by_line += [ln for ln in mine if not no_words(ln["text"])]
         elif len(p["translation"].splitlines()) == len(mine):
             for ln, t in zip(mine, p["translation"].splitlines()):
@@ -314,15 +318,50 @@ INK_CONTRAST = 60    # text darker than the paper by less than this (0-255) is n
 ROW_TO_FONT = 1.2    # an OCR row box is about 1.2 x the font size high (letters with tails, plus a little room)
 
 
+def _grids(r):
+    """The ruled tables on the cleaned picture the OCR read (same pixels as its boxes): [(xs, ys)] of their rules."""
+    import cv2
+    import numpy as np
+    png = (r.get("ocr") or {}).get("_cleaned_png")
+    if not png:
+        return []
+    return P.find_grids(cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE))
+
+
+def _cells(line, grids):
+    """A line read straight across a ruled table's cells (Tesseract reads a table row as one line), cut into one piece
+    per cell by where each word's middle sits: [(text, box)]. Any other line is one piece."""
+    words, boxes = line["text"].split(), line.get("word_boxes") or []
+    cy = (line["box"][1] + line["box"][3]) / 2
+    for xs, ys in grids if len(words) == len(boxes) > 1 else []:
+        if not ys[0] <= cy <= ys[-1]:
+            continue
+        cells = []   # [column, words, boxes]
+        for w, b in zip(words, boxes):
+            col = next((k for k in range(len(xs) - 1) if xs[k] <= (b[0] + b[2]) / 2 < xs[k + 1]), None)
+            if cells and cells[-1][0] == col:
+                cells[-1][1].append(w)
+                cells[-1][2].append(b)
+            else:
+                cells.append([col, [w], [b]])
+        if len(cells) > 1:
+            return [(" ".join(ws), [min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs),
+                                    max(b[3] for b in bs)]) for _, ws, bs in cells]
+    return [(line["text"], line["box"])]
+
+
 def _scan_rows(r):
     """Each OCR segment's place in the cleaned picture's pixels: {segment index: (row box, [(piece text, piece box)])}
-    (a row's pieces are what OCR read apart on that row, e.g. a table's cells). Segments are matched to the OCR rows
-    by their text, so older saved results (no boxes in their segments) work too."""
+    (a row's pieces are what OCR read apart on that row, e.g. a table's cells; a row read as one line across a ruled
+    table is cut at its column rules). Segments are matched to the OCR rows by their text, so older saved results
+    (no boxes in their segments) work too."""
     by_text = {}   # text -> its rows in reading order: a line printed twice is matched to its own copy
-    for row in P.rows_of((r.get("ocr") or {}).get("lines") or []):
+    rows = P.rows_of((r.get("ocr") or {}).get("lines") or [])
+    grids = _grids(r) if any(ln.get("word_boxes") for row in rows for ln in row) else []
+    for row in rows:
         box = P.row_box(row)
         if box:
-            pieces = [(ln["text"], ln["box"]) for ln in row if ln.get("box") and ln["box"][2] > ln["box"][0]]
+            pieces = [pc for ln in row if ln.get("box") and ln["box"][2] > ln["box"][0] for pc in _cells(ln, grids)]
             by_text.setdefault("  ".join(ln["text"] for ln in row), []).append((box, pieces))
     out = {}
     for i, sg in enumerate(r.get("segments", [])):
@@ -350,10 +389,22 @@ def _paper_and_ink(gray, box):
     return paper * 0x010101, ink * 0x010101
 
 
+def _scan_prose(texts, mine):
+    """Running text on a scan (the is_prose test, for OCR rows): rows each read in one piece, all but the last filling
+    most of the width and long enough to be part of a sentence. (A title under them is kept apart already, when the
+    lines are grouped: translate.TALLER.) texts: the rows' text; mine: their (box, pieces)."""
+    if len(mine) < 2 or any(len(m[1]) > 1 for m in mine):   # a row read in pieces is a table row or a form line
+        return False
+    order = sorted(range(len(mine)), key=lambda k: mine[k][0][1])
+    width = max(mine[k][0][2] for k in order) - min(mine[k][0][0] for k in order)
+    return all(mine[k][0][2] - mine[k][0][0] >= PROSE_FILL * width and long_line(texts[k]) for k in order[:-1])
+
+
 def _picture_jobs(result, translation, translator=None, target=None):
     """What to write where on the picture the OCR read: (jobs [(translation, [row boxes in pixels], original)], rows
-    {segment: (box, pieces)}, skipped). Only parts read by OCR (PDF text is written by write_page). A row that OCR
-    read in separate pieces (a table row, a form line) is translated piece by piece, so each cell keeps its place."""
+    {segment: (box, pieces)}, skipped). Only parts read by OCR (PDF text is written by write_page). With a translator,
+    a part that is not running text (table rows, a form, an address) is translated row by row, and a row that OCR
+    read in separate pieces (a table's cells) piece by piece, so each keeps its own place - as on digital pages."""
     rows = _scan_rows(result)
     segs = result.get("segments", [])
     jobs, pieces, skipped = [], [], []   # pieces: (text, box)
@@ -366,8 +417,11 @@ def _picture_jobs(result, translation, translator=None, target=None):
         if not mine or any(m is None for m in mine):
             skipped.append(f"“{p['text'][:40]}…”: no position on the picture (read by the local AI)")
             continue
-        if translator and len(mine) == 1 and len(mine[0][1]) > 1 and p["how"] != "corrected by a person":
-            pieces += [pc for pc in mine[0][1] if not no_words(pc[0])]   # a table row: cell by cell
+        texts = [segs[i]["text"] for i in p["segments"]]
+        if translator and p["how"] not in BY_PERSON and (
+                any(len(m[1]) > 1 for m in mine) or (len(mine) > 1 and not _scan_prose(texts, mine))):
+            for text, (box, row_pieces) in zip(texts, mine):   # row by row; a table row cell by cell
+                pieces += [pc for pc in (row_pieces if len(row_pieces) > 1 else [(text, box)]) if not no_words(pc[0])]
             continue
         if p.get("flag") and "number" in p["flag"]:
             skipped.append(f"“{p['text'][:40]}…”: left in the original language ({p['flag']})")
@@ -448,7 +502,7 @@ def rebuild_scan(page, result, translation, scratch, translator=None, target=Non
         for b, (paper, _) in zip(mine, colours):
             pp.draw_rect(pymupdf.Rect(b) + (-2, -2, 2, 2), color=None, fill=[((paper >> 16) & 255) / 255] * 3)
         h = statistics.median(b[3] - b[1] for b in mine)
-        h = body if abs(h - body) <= 0.3 * body else h   # ordinary lines share one size; headings keep their own
+        h = body if abs(h - body) <= SAME_SIZE * body else h   # ordinary lines share one size; headings keep theirs
         looks.append({"size": max(6.0, h / ROW_TO_FONT), "color": min(c[1] for c in colours), "serif": False,
                       "bold": False})
     # the picture is shown in the page's box, keeping its shape: a point on it -> a point on the page
@@ -559,18 +613,24 @@ def rebuild(data, filename, results, translations, translator=None, target=None)
         page = doc[r["page"] - 1]
         tr = translations.get(r["page"])
         places = report["places"].setdefault(r["page"], [])
-        if r["type"] in ("scanned", "image"):   # the whole page is a picture: step 7b
+        garbled = r["signals"].get("garbled_share", 0) > P.GARBLED_PAGE and r["type"] not in ("blank", "error")
+        if r["type"] in ("scanned", "image") or (garbled and r.get("ocr") and not page.rotation):
+            # the whole page is a picture (step 7b) - or its letters are stored garbled, so its text was read with OCR
+            # from a picture of the page: the translation is written on that picture the same way
             written, skipped, notes = rebuild_scan(page, r, tr, scratch, translator, target, places)
             if not written:
                 report["kept_pages"].append(f"page {r['page']}: kept as it is (nothing on the picture to change)")
+            elif r["type"] not in ("scanned", "image"):
+                notes.append("its letters are stored garbled in the PDF, so the page was rebuilt from the picture the "
+                             "OCR read: the translation is real text, the rest of the page is now a picture")
             report["parts_written"] += written
             report["pages_rebuilt"] += bool(written)
             report["skipped"] += [f"page {r['page']}: {s_}" for s_ in skipped]
             report["notes"] += [f"page {r['page']}: {n_}" for n_ in notes]
             continue
-        if r["type"] in ("blank", "error") or r["signals"].get("garbled_share", 0) > 0.05:
+        if r["type"] in ("blank", "error") or garbled:
             why = {"blank": "blank page", "error": "the page could not be read"}.get(
-                r["type"], "its letters are stored garbled in the PDF")
+                r["type"], "its letters are stored garbled in the PDF" + (" and it is turned" if page.rotation else ""))
             report["kept_pages"].append(f"page {r['page']}: kept as it is ({why})")
             continue
         if page.rotation:

@@ -6,6 +6,8 @@ fields.py - the main fields of a document, found on this computer (free, instant
   lorry receipt / bilty       G.R. / bilty no., date, from, to, consignor, consignee, GSTINs, packages,
                               description, weight, declared value, freight (paid / to pay / TBB), e-way bill
                               no., private marka, delivery at
+  ID (KYC) form               name, date of birth, Aadhaar and PAN (hidden, all but the last 4, as the masked copy
+                              shows them), date
 
 How: every field has the labels that real forms print before it (English, Hindi, Chinese) and the kind of
 value that must follow it (a date, an amount, a GSTIN ...). The value is taken from the same line after the
@@ -117,6 +119,9 @@ def _no_dates(text):
     return DATE.sub(" ", text)
 
 
+ID_LABEL = {"aadhaar": "Aadhaar", "pan": "PAN"}   # kind -> the word the masking step looks for next to the number
+
+
 def value_of(kind, text, cut=False):
     """The value of `kind` at the start of `text` (what follows a label), or None. cut: the text comes from OCR,
     where two spaces separate pieces of text read apart: the value is the first piece."""
@@ -149,6 +154,10 @@ def value_of(kind, text, cut=False):
         return "".join(m.groups()) if m else None
     if kind == "status":
         return None
+    if kind in ID_LABEL:   # an ID number after its label, as the masking step recognises it (the label is what
+        said = ID_LABEL[kind]   # tells it the number is an Aadhaar number or a PAN); extract() shows it hidden
+        found = [f for f in mask.find(f"{said}: {text}") if f["kind"].startswith(said)]
+        return found[0]["value"] if found else None
     if kind == "sentence":
         text = re.split(r"(?<=\w)[.。]\s", text)[0]
     # text: a name or a place (a GSTIN in it is a field of its own)
@@ -201,19 +210,32 @@ F = {  # field name -> (kind, labels in order of preference)
     "E-way bill no.": ("eway", _labels(r"e[\s-]?way\s*(?:bill)?(?:\s*no\.?)?", r"ewb\s*n?o?\.?", r"ewbn")),
     "Private marka": ("id", _labels(r"private\s*marka?", r"p\.\s?m\.", r"प्राइवेट\s*मार्का", r"मार्का")),
     "Delivery at": ("text", _labels(r"delivery\s*at", r"deliver\s*at")),
+    # identity (KYC) forms; an ID number is shown hidden, the way the masking step hides it (all but its last 4)
+    # (no bare Hindi "नाम": it is also part of "पिता का नाम" (father's name), "बैंक का नाम", "नाम वस्तु")
+    "Name": ("text", _labels(r"(?:full|applicant'?s?|customer'?s?|account\s*holder'?s?)\s*name",
+                             r"name\s*of\s*(?:the\s*)?(?:applicant|customer|account\s*holder)", r"name",
+                             r"पूरा\s*नाम", r"आवेदक\s*का\s*नाम")),
+    "Date of birth": ("date", _labels(r"date\s*of\s*birth", r"d\.?\s?o\.?\s?b\.?", r"जन्म\s*(?:तिथि|तारीख)")),
+    "Aadhaar": ("aadhaar", _labels(r"aadhaa?r(?:\s*(?:card\s*)?(?:no\.?|number))?", r"आधार(?:\s*(?:संख्या|नंबर))?")),
+    "PAN": ("pan", _labels(r"pan(?:\s*(?:card\s*)?(?:no\.?|number))?", r"पैन(?:\s*(?:संख्या|नंबर))?")),
     # labels read only so that their words are not taken for another field ("Date of birth" is not a date field)
     "_ignore": ("text", _labels(r"date\s*of\s*birth", r"d\.?o\.?b\.?", r"rate", r"amount",
                                 r"freight\s*to\s*pay", r"to\s*pay", r"particulars", r"remarks", r"booking\s*incharge", r"(?:consignor|consignee|driver|office|transporter)\s*copy",
                                 r"gstin", r"gst\s*no", r"pan(?=\s*[:.])", r"mob(?:ile)?\.?", r"ph(?:one)?\.?(?=\s*[:.])",
                                 r"add(?:ress)?(?=\s*[:.])", r"e-?mail",
+                                r"(?:bank|branch|father'?s?|mother'?s?|spouse'?s?|husband'?s?|nominee'?s?|company|firm)"
+                                r"\s*name",   # not the person's own name (KYC forms)
+                                r"name\s*of\s*(?:the\s*)?(?:bank|branch|father|mother|spouse|husband|nominee|guardian|"
+                                r"company|firm|employer)",
                                 r"transporter\s*id", r"transport\s*id", r"trans\s*id", r"gst\s*payable\s*by")),
 }
-TEXT_NEEDS_COLON = {"Buyer", "Consignor", "Consignee", "From", "To", "Description", "Delivery at", "Payment"}
+TEXT_NEEDS_COLON = {"Buyer", "Consignor", "Consignee", "From", "To", "Description", "Delivery at", "Payment", "Name"}
 
 INVOICE = ["Number", "Date", "Due date", "Buyer", "Subtotal", "Total", "Payment"]
 FIELDS_FOR = {
     "Invoice": INVOICE, "Receipt": INVOICE, "Order": INVOICE, "Delivery note": INVOICE,
     "Bank statement": ["Opening balance", "Closing balance"],
+    "KYC / identity form": ["Name", "Date of birth", "Aadhaar", "PAN", "Date"],
     "Lorry receipt / bilty": ["G.R. / bilty number", "Date", "From", "To", "Consignor", "Consignee", "Packages",
                               "Description", "Weight (kg)", "Declared value", "Freight", "Total", "E-way bill no.",
                               "Private marka", "Delivery at"],
@@ -512,6 +534,8 @@ def extract(results, doc_type):
             by_ai = any(r["page"] == page and (r.get("ocr") or {}).get("ai_read") for r in results)
             note = (f"OCR was unsure ({conf:.0f}%), often handwriting: check it" if unsure else
                     "read by the local AI, which can guess unclear writing: check it" if by_ai else "")
+            if F[name][0] in ID_LABEL:  # an ID number is shown hidden, the way the masking step hides it
+                value = mask.hidden(value)
             out.append({"field": name, "value": value, "page": page, "check": False if note else None, "note": note})
     got = {f["field"]: f for f in out}
     if doc_type in FIELDS_FOR and "Date" in names and "Date" not in got:  # receipts often print the date bare

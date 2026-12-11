@@ -108,9 +108,11 @@ def main():
     from learning import DATA, read_jsonl
     o = overview(read_jsonl(DATA / "history.jsonl"))
     t = o["totals"]
+    def secs(x):  # None: no page of that kind logged yet
+        return f"{x} s" if x is not None else "- (none yet)"
     print(f"{t['documents']} documents, {t['pages']} pages ({t['ocr_pages']} read with OCR, {t['to_check']} to check "
-          f"below {P.REVIEW_BELOW}%), {t['avg_seconds_ocr_page']} s per OCR page, "
-          f"{t['avg_seconds_digital_page']} s per digital page, cost per page Rs {t['cost_per_page']:.2f}")
+          f"below {P.REVIEW_BELOW}%), {secs(t['avg_seconds_ocr_page'])} per OCR page, "
+          f"{secs(t['avg_seconds_digital_page'])} per digital page, cost per page Rs {t['cost_per_page']:.2f}")
     print("pages by type:", o["by_type"])
     print("pages by the tool that read them:", o["by_tool"])
     print(f"words read: {t['words']} on {t['pages_with_words']} pages (word counts are logged since 10 Dec 2026)")

@@ -1,9 +1,10 @@
 {
- "_about": "Answer key for fields.py: the main fields printed on the test samples. Values are taken from how make_samples.py builds each sample (invoice_html, s04, s05, s08, s13, s15, s20), not from any program output. Score with:  python src/fields.py --score",
+ "_about": "Answer key for fields.py: the main fields printed on the test samples. Values are taken from how make_samples.py builds each sample (invoice_html, s04, s05, s08, s13, s15, s19, s20), not from any program output. ID numbers (Aadhaar, PAN) are written hidden, all but the last 4, the way the pipeline shows them. Score with:  python src/fields.py --score",
  "sample_04.pdf": {"Number": "SRP/2026/0417", "Date": "14-10-2026", "Due date": "13-11-2026", "Buyer": "Brightwave Logistics", "Subtotal": "56,150.00", "Tax": "10,107.00", "Total": "66,257.00", "Payment": "bank transfer within 30 days", "Currency": "INR"},
  "sample_05.pdf": {"Period": "01-09-2026 to 30-09-2026", "Opening balance": "84,250.00", "Closing balance": "343,554.52"},
  "sample_08.pdf": {"Number": "CLT-88213", "Date": "14-10-2026", "Due date": "13-11-2026", "Buyer": "Harvest Lane Wholesale", "Subtotal": "53,200.00", "Tax": "9,576.00", "Total": "62,776.00", "Payment": "bank transfer within 30 days", "Currency": "INR"},
  "sample_13.pdf": {"Total": "8,625"},
  "sample_15.pdf": {"Number": "HR-2026-1107", "Date": "2026-11-07", "Buyer": "Sunridge Packaging Co., Coimbatore, India", "Total": "12,390.00", "Currency": "USD"},
- "sample_20.jpg": {"Number": "004127", "Date": "28-11-2026", "Subtotal": "230.00", "Tax": "5.75 + 5.75", "Total": "241.50"}
+ "sample_20.jpg": {"Number": "004127", "Date": "28-11-2026", "Subtotal": "230.00", "Tax": "5.75 + 5.75", "Total": "241.50"},
+ "sample_19.pdf": {"Name": "RAHUL SAMPLEKUMAR", "Date of birth": "01-01-1990", "Aadhaar": "XXXX XXXX 2222", "PAN": "XXXXXX234F", "Date": "28-11-2026"}
 }

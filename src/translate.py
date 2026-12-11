@@ -6,7 +6,8 @@ How a page is translated:
                 that belong to one paragraph (a line that runs on, with the next line just below it) are joined first,
                 so the model sees whole sentences.
   2. Skip     - parts already in the target language, and parts with no words (numbers, amounts, dates, codes),
-                are kept exactly as they are: no AI needed, no time spent.
+                are kept exactly as they are: no AI needed, no time spent. A part mostly in the target language
+                that holds a whole sentence in another language gets only that sentence translated.
   3. Reuse    - every good translation is saved in data/translations.jsonl, so the same text is never translated
                 twice (forms and invoices repeat "Name", "Date", "Total" a lot).
   4. Translate - TranslateGemma 4B through Ollama, on this computer (local_ai.py), a few parts at a time.
@@ -52,8 +53,14 @@ PROMPT = ("You are a professional {sl} ({sc}) to {tl} ({tc}) translator. Your go
           "Please translate the following {sl} text into {tl}:\n\n\n{text}")
 SENTENCE_END = tuple(".।?!:;。！？")
 LONG_LINE = 8          # words; a scan line this long that doesn't end a sentence continues on the next line
+LONG_IN = {"Tamil": 5}  # ... in Tamil, 5 words: its words are about 1.7x as long (8.5 letters a word vs 5.0 in English
+                       # and 4.2 in Hindi, on the test set's scans), so a wrapped Tamil line has only 5-6 of them
+ZERO_WIDTH = "\u200c\u200d"   # joiners OCR leaves after Tamil and Hindi letters: no part of how a line ends
+PIECES = "  "          # a scan line read in separate pieces (a table row, a form line) has them joined by two spaces
 MAX_PART = 1200        # characters; longer paragraphs are cut, so one request never gets huge
 JOIN_GAP = 1.0         # line heights: a scan line that continues a paragraph starts at most this far below the last
+TALLER = 1.2           # a scan line more than 1.2x as tall as the line above starts something new (a title): on the
+                       # test set's scans a wrapped line is at most 1.09x as tall as the one above it, a title 1.31x
 LONE_MARKS = re.compile(r"^(?:[.,·*|'`]+\s+)+|(?:\s+[.,·*|'`…]+)+$")   # specks OCR read as marks, alone at an end
 CODE = re.compile(r"^[\w./@:+#%₹$€£-]*\d[\w./@:+#%₹$€£-]*$")  # one word containing a digit: ID, amount, date
 WORKERS = 4            # parts translated at the same time (local_ai.start lets Ollama answer 4 at once)
@@ -65,13 +72,22 @@ def name(code):
 
 def runs_on(a, b):
     """Whether scan line b can carry on line a's paragraph by where the two sit: b starts just below a (at most
-    JOIN_GAP line heights lower) and they overlap side to side (same column, same picture). Lines without a box
-    (results saved by older versions) are judged by their words alone."""
+    JOIN_GAP line heights lower), they overlap side to side (same column, same picture) and b is not in clearly
+    bigger letters (TALLER). Lines without a box (results saved by older versions) are judged by their words alone."""
     if not (a.get("box") and b.get("box")):
         return True
     (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = a["box"], b["box"]
     h = max(1, ay1 - ay0)
-    return -h / 2 <= by0 - ay1 <= JOIN_GAP * h and bx0 < ax1 and bx1 > ax0
+    return -h / 2 <= by0 - ay1 <= JOIN_GAP * h and bx0 < ax1 and bx1 > ax0 and by1 - by0 <= TALLER * h
+
+
+def long_line(text):
+    """A scan line long enough to be part of a paragraph: LONG_LINE words (LONG_IN for a line mostly in a script with
+    long words). A mark standing alone ("-", "/", "|") is not a word."""
+    words = sum(any(c.isalnum() for c in w) for w in text.split())
+    letters = [P.script_of(c) for c in text if not c.isspace()]
+    need = min([LONG_LINE] + [n for script, n in LONG_IN.items() if letters.count(script) > len(letters) / 2])
+    return words >= need
 
 
 def parts_of(segments):
@@ -86,7 +102,8 @@ def parts_of(segments):
             continue
         prev = parts[-1] if parts else None
         if (prev and prev["scan"] and scan and len(prev["text"]) < MAX_PART
-                and len(prev["last"].split()) >= LONG_LINE and not prev["last"].endswith(SENTENCE_END)
+                and long_line(prev["last"]) and not prev["last"].rstrip(ZERO_WIDTH).endswith(SENTENCE_END)
+                and PIECES not in prev["last"] and PIECES not in text   # table rows and form lines stand alone
                 and runs_on(segments[prev["segments"][-1]], s)):
             prev["text"] += " " + text   # the scan line before ran on into this one: same paragraph
             prev["segments"].append(i)
@@ -140,6 +157,35 @@ def nothing_to_translate(text):
     if not any(ch.isalpha() for ch in t):
         return True
     return " " not in t and bool(CODE.match(t) or "@" in t or t.lower().startswith(("http", "www.")))
+
+
+SENTENCES = re.compile(r"(?<=[.!?।。！？])(\s+)")   # a sentence's end mark and the space after it
+
+
+def mixed_sentences(text, page_langs, target):
+    """A part mostly in the target language can still hold a whole sentence in another one ("... the Indore store.
+    कृपया डिलीवरी 5 दिसंबर से पहले करें। Please call before delivery."). Then: [(piece, language to translate it
+    from, or None to keep it)], its sentences and the spaces between them, in order. Otherwise None: the part is kept
+    whole."""
+    pieces = SENTENCES.split(text)   # [sentence, space, sentence, ...]
+    if len(pieces) < 3:
+        return None
+    out = []
+    for k, piece in enumerate(pieces):
+        src = part_language(piece, page_langs) if k % 2 == 0 and not nothing_to_translate(piece) else "-"
+        out.append((piece, src if src not in ("-", target) else None))
+    return out if any(src for _, src in out) else None
+
+
+def _fill(part, k, out, how, flag):
+    """Put a translation into a part (k None), or into piece k of a part that mixes languages."""
+    if k is None:
+        part["translation"], part["how"] = out, how
+    else:
+        part["out"][k] = out
+        part["hows"].append(how)
+    if flag:
+        part["flag"] = flag
 
 
 def numbers(text):
@@ -257,28 +303,40 @@ class Translator:
     def translate_page(self, result, target, progress=None):
         """Translate one page result (from pipeline.process_page). progress(fraction) is called as parts finish."""
         t0 = time.time()
+        langs = result.get("languages", [])
         parts = []
         for p in parts_of(result.get("segments", [])):
-            src = part_language(p["text"], result.get("languages", []))
+            src = part_language(p["text"], langs)
             how = ("kept: no words to translate" if nothing_to_translate(p["text"]) else
                    "kept: language unclear" if src == "-" else
                    f"kept: already {name(target)}" if src == target else None)
-            parts.append({"from": src, "text": p["text"], "segments": p["segments"],
-                          "translation": p["text"] if how else None, "how": how})
+            part = {"from": src, "text": p["text"], "segments": p["segments"],
+                    "translation": p["text"] if how else None, "how": how}
+            if how == f"kept: already {name(target)}" and (mixed := mixed_sentences(p["text"], langs, target)):
+                part.update(translation=None, how=None, mixed=mixed)   # its sentences in another language are translated
+            parts.append(part)
         for p in parts:  # a person's own translation comes first, also for parts the AI would keep as they are
             fix = self.corrections.get((p["from"], target, p["text"]))
             if fix is not None:
                 p["translation"], p["how"] = fix, "reused: a person's correction"
+                p.pop("mixed", None)
                 if not numbers_kept(p["text"], fix):
                     p["flag"] = NUMBER_LOST
-        todo = {}  # identical parts on a page are translated once
+        todo = {}  # identical texts on a page are translated once: key -> [(part, its piece number or None)]
         for p in parts:
-            if p["how"] is None:
-                key = self._key(p["text"], p["from"], target)
+            if p["how"] is not None:
+                continue
+            if "mixed" in p:
+                p["out"], p["hows"] = [piece for piece, _ in p["mixed"]], []
+                texts = [(k, piece, src) for k, (piece, src) in enumerate(p["mixed"]) if src]
+            else:
+                texts = [(None, p["text"], p["from"])]
+            for k, text, src in texts:
+                key = self._key(text, src, target)
                 if key in self.saved:
-                    p["translation"], p["how"] = self.saved[key], "reused"
+                    _fill(p, k, self.saved[key], "reused", None)
                 else:
-                    todo.setdefault(key, []).append(p)
+                    todo.setdefault(key, []).append((p, k))
         if todo:
             with ThreadPoolExecutor(max_workers=WORKERS) as pool:
                 jobs = {pool.submit(self.ai_translate, key[4], key[2], key[3]): key for key in todo}
@@ -287,12 +345,14 @@ class Translator:
                     out, flag = job.result()
                     if flag is None:
                         self._save(key, out)
-                    for p in todo[key]:
-                        p["translation"], p["how"] = out, "AI"
-                        if flag:
-                            p["flag"] = flag
+                    for p, k in todo[key]:
+                        _fill(p, k, out, "AI", flag)
                     if progress:
                         progress(n / len(todo))
+        for p in parts:   # a part that mixes languages: its pieces put back together, in their order
+            if p.pop("mixed", None) is not None:
+                p["translation"] = "".join(p.pop("out"))
+                p["how"] = "AI" if "AI" in p.pop("hows") else "reused"
         return {"to": target, "model": self.model, "parts": parts,
                 "text": "\n".join(p["translation"] for p in parts), "flags": flag_list(parts),
                 "seconds": round(time.time() - t0, 1)}

@@ -24,6 +24,7 @@ import re
 import threading
 import time
 import unicodedata
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 
@@ -33,7 +34,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.8"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.9"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -45,6 +46,9 @@ PADDLE_MAX_SIDE = 1800         # PaddleOCR reads a smaller picture: ~5x faster, 
 READ_WORKERS = 4               # pages read at the same time (threads) by the app on a computer (decision log)
 BLANK_INK = 0.005              # a scanned page of plain paper with less ink than this (0.5%) may be an empty sheet;
                                # PaddleOCR takes one look before it is called blank (a title line alone is ~0.1-0.3%)
+GARBLED_PAGE = 0.05            # more than 5% of a page's Hindi/Tamil words garbled -> its stored text is not used: OCR
+PHOTO_INK = 0.25               # a picture with few words that is at least a quarter dark (ink) is a photo or graphic;
+                               # paper with writing is far lighter: test set documents <= 10% (a dense table), photos 66%
 
 # ------------------------------------------------------------------ 1. INTAKE
 
@@ -133,17 +137,27 @@ def image_cover(page):
 
 
 def measure(page):
+    """The numbers the page is sorted by. "chars" counts only letters a reader can see: a scanner's own OCR layer
+    (letters drawn invisible over the picture) is counted apart as "hidden_chars". "drawings" (drawn shapes) is
+    counted only on a page with no letters and no pictures, where it is the one sign of writing (text as outlines)."""
     text = page.get_text()
     tables = [t for t in page.find_tables().tables if t.row_count >= 2 and t.col_count >= 2]
-    return {"chars": sum(1 for c in text if not c.isspace()), "image_cover": round(image_cover(page), 3),
-            "tables": len(tables), "garbled_share": round(garbled_share(text), 3)}, tables
+    hidden = sum(1 for span in page.get_texttrace() if span["type"] == 3 or span["opacity"] == 0
+                 for ch in span["chars"] if not chr(ch[0]).isspace()) if text.strip() else 0
+    signals = {"chars": sum(1 for c in text if not c.isspace()) - hidden, "image_cover": round(image_cover(page), 3),
+               "tables": len(tables), "garbled_share": round(garbled_share(text), 3)}
+    if hidden:
+        signals["hidden_chars"] = hidden
+    if signals["chars"] == 0 and signals["image_cover"] < 0.01:
+        signals["drawings"] = len(page.get_cdrawings())
+    return signals, tables
 
 
 def sort_page(m):
     """Hand-written rules. learning.py can replace them with a model trained on corrections."""
     if m["chars"] == 0 and m["image_cover"] < 0.01:
         return "blank", "no text and no pictures"
-    if m["chars"] < 20 and m["image_cover"] >= 0.8:
+    if m["chars"] < 20 and m["image_cover"] >= 0.8 or m["chars"] == 0:   # no letters: whatever it says is in a picture
         return "scanned", f"almost no text ({m['chars']} chars) and {m['image_cover']:.0%} covered by a picture"
     if m["image_cover"] >= 0.2:
         return "mixed", f"real text ({m['chars']} chars) plus pictures covering {m['image_cover']:.0%}"
@@ -152,14 +166,46 @@ def sort_page(m):
     return "text", f"{m['chars']} chars of real text, no pictures, no table grid"
 
 
+def check_sort(signals, page_type, reason):
+    """What a sorter (the rules or a learned one) can't see in its four numbers, checked after it:
+    - no letters and no pictures, but drawn shapes: text drawn as outlines (print-ready files, some forms) looks empty
+      to a PDF reader, so OCR reads the page (on a page of only lines or a frame it finds nothing: blank);
+    - no letters at all: whatever the page says is in its pictures, so it is read like a scan;
+    - invisible letters over the picture (a scanner's own OCR layer): an unchecked guess with no confidence score,
+      so the page is read again with OCR (the hidden letters are not counted as text)."""
+    if signals["chars"] == 0:
+        if page_type == "blank" and signals.get("drawings"):
+            page_type, reason = "scanned", (f"no letters and no pictures, but {signals['drawings']} drawn shape(s): "
+                                            "maybe text drawn as outlines -> read with OCR")
+        elif page_type not in ("blank", "scanned"):
+            page_type, reason = "scanned", (f"no letters; pictures cover {signals['image_cover']:.0%} of the page -> "
+                                            "read with OCR")
+    if signals.get("hidden_chars") and page_type == "scanned":
+        reason += (f"; its {signals['hidden_chars']} stored letters are invisible (a scanner's own OCR layer, never "
+                   "checked) -> read again with OCR")
+    return page_type, reason
+
+
 # ------------------------------------------------------------------ 3. EXTRACT (digital)
 
 def extract_blocks(page, tables=()):
+    """The page's text blocks: text, where it sits (bbox, in points), its language and its letter size (size: the size
+    most of its letters are printed in, in points)."""
+    tp = page.get_textpage()
+    sizes = {}
+    for b in page.get_text("dict", textpage=tp)["blocks"]:
+        letters = Counter()
+        for line in b.get("lines", []):
+            for span in line["spans"]:
+                letters[round(span["size"], 1)] += len(span["text"].strip())
+        if letters:
+            sizes[tuple(round(v) for v in b["bbox"])] = letters.most_common(1)[0][0]
     blocks = []
-    for x0, y0, x1, y1, text, _, kind in page.get_text("blocks", sort=True):
+    for x0, y0, x1, y1, text, _, kind in page.get_text("blocks", textpage=tp, sort=True):
         text = text.strip()
         if kind == 0 and text:
-            blocks.append({"text": text, "bbox": [round(v) for v in (x0, y0, x1, y1)], "language": detect_language(text)})
+            bbox = [round(v) for v in (x0, y0, x1, y1)]
+            blocks.append({"text": text, "bbox": bbox, "language": detect_language(text), "size": sizes.get(tuple(bbox))})
     return reading_order(blocks, [t.bbox for t in tables])
 
 
@@ -400,7 +446,14 @@ def waited():
     return getattr(_WAITS, "seconds", 0.0)
 
 
-TESSERACT_TIMEOUT = 6  # seconds; on very noisy pages Tesseract can grind for 20 s+ and still fail
+# Seconds Tesseract may take on one page (real time, so a busy computer reaches it sooner). On a page it can't read,
+# Tesseract grinds and still fails: on sample_09's very poor scan (page 1) it took 15.5 s for 12% of the writing,
+# a page PaddleOCR reads 91% right. Measured 11 Dec in the final test (4 pages at a time, nothing else running):
+# normal pages took at most 4.8 s. The limit was 6 s: in a test run made while the computer was also reading and
+# translating other files, it stopped Tesseract on a page it reads 99.8% right (bundle page 15), and PaddleOCR then
+# read that page 51% right. 12 s is 2.5x the slowest normal page.
+TESSERACT_TIMEOUT = 12
+_STOPPED = threading.local()   # .flag: this thread's last Tesseract run was stopped by the time limit
 
 
 def tesseract_lines(bw, lang, psm):
@@ -409,6 +462,7 @@ def tesseract_lines(bw, lang, psm):
         d = pytesseract.image_to_data(bw, lang=lang if lang == "eng" else f"{lang}+eng", config=f"--psm {psm}",
                                       output_type=pytesseract.Output.DICT, timeout=TESSERACT_TIMEOUT)
     except RuntimeError:  # took too long -> treat as "unsure", the ladder moves on
+        _STOPPED.flag = True
         return []
     lines = {}
     for i, word in enumerate(d["text"]):
@@ -755,11 +809,12 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
     if mode == "Auto" and learner and learner.skip_tesseract(quality):
         steps.append("router skipped Tesseract (learned: pages this messy need PaddleOCR)")
     elif mode in ("Auto", "Tesseract"):
-        t = time.time()
+        t, _STOPPED.flag = time.time(), False
         lines = run_tesseract(prep["bw"], lang)
         cover = coverage(lines, prep["bw"])
         timings["Tesseract"] = time.time() - t
-        steps.append(f"Tesseract {page_conf(lines):.0f}%" +
+        steps.append(f"Tesseract stopped after {TESSERACT_TIMEOUT} s (no reading)" if _STOPPED.flag and not lines else
+                     f"Tesseract {page_conf(lines):.0f}%" +
                      (f", but its lines cover only {cover:.0%} of the writing" if lines and cover < MIN_COVER else ""))
         outcome = (quality, page_conf(lines), cover >= MIN_COVER)  # for the router; recorded by process_page
     tesseract_ok = page_conf(lines) >= TESSERACT_GOOD_ENOUGH and cover >= MIN_COVER
@@ -820,12 +875,16 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
             else:
                 steps.append("the local AI could not help (kept the ladder's result)")
 
-    tidied = 0
+    tidied, example = 0, None
     for ln in lines if not ai_read else []:
+        before = ln["text"]
         ln["text"], k = tidy_ocr_text(ln["text"])
         tidied += k
+        if example is None and TWO_POINTS.search(before):   # one of this page's own numbers, to show what was done
+            m = TWO_POINTS.search(before).group()
+            example = f' ("{m}" -> "{m.replace(".", ",", m.count(".") - 1)}")'
     if tidied:
-        steps.append(f"{tidied} speck(s) or number(s) with two decimal points put right (\"90.964.81\" -> \"90,964.81\")")
+        steps.append(f"{tidied} speck(s) or number(s) with two decimal points put right{example or ''}")
     tables, extra = [], []
     if not ai_read:   # the AI's lines have no place on the page
         try:
@@ -925,10 +984,11 @@ def _norm_words(text):
 def final_segments(result):
     """Combine direct PDF text and OCR into one list of lines, each tagged with where it came from."""
     segs = []
-    garbled = result["signals"]["garbled_share"] > 0.05
+    garbled = result["signals"]["garbled_share"] > GARBLED_PAGE
     if not garbled:
-        segs += [{"text": b["text"], "source": "PDF text", "conf": 100.0, "bbox": b["bbox"]}  # bbox: where it sits
-                 for b in result["blocks"]]                                                 # (step 7 writes there)
+        segs += [{"text": b["text"], "source": "PDF text", "conf": 100.0, "bbox": b["bbox"],  # bbox: where it sits
+                  "language": b.get("language"), "size": b.get("size")}                     # (step 7 writes there)
+                 for b in result["blocks"]]
     if result["ocr"]:
         known = _norm_words(" ".join(s["text"] for s in segs))
         for row in rows_of(result["ocr"]["lines"]):
@@ -937,7 +997,8 @@ def final_segments(result):
             if segs and words and len(words & known) / len(words) > 0.6:
                 continue  # already read exactly from the PDF itself
             segs.append({"text": text, "source": " + ".join(dict.fromkeys(ln["source"] for ln in row)),
-                         "conf": round(float(np.mean([ln["conf"] for ln in row])), 1), "box": row_box(row)})
+                         "conf": round(float(np.mean([ln["conf"] for ln in row])), 1), "box": row_box(row),
+                         "language": detect_language(text)})
     return segs
 
 
@@ -957,7 +1018,7 @@ def start_page(page, number, ocr_lang="auto", learner=None):
     at once. Measures and sorts the page, reads its text and tables, and draws the picture for OCR.
     Returns (result so far, OCR job or None)."""
     signals, tables = measure(page)
-    page_type, reason = learner.sort(signals) if learner else sort_page(signals)
+    page_type, reason = check_sort(signals, *(learner.sort(signals) if learner else sort_page(signals)))
     result = {"page": number, "type": page_type, "reason": reason, "signals": signals,
               "page_size": [round(page.rect.width, 1), round(page.rect.height, 1)],
               "route": [], "blocks": [], "tables": [], "ocr": None, "flags": []}
@@ -972,7 +1033,7 @@ def start_page(page, number, ocr_lang="auto", learner=None):
                 result["route"].append(f"{sum(t['reread'] for t in result['tables'])} table cell(s) with a broken "
                                        "text layer re-read by Tesseract")
 
-    garbled = signals["garbled_share"] > 0.05
+    garbled = signals["garbled_share"] > GARBLED_PAGE
     if not (page_type in ("scanned", "mixed") or garbled):
         return result, None
     if garbled:
@@ -982,6 +1043,13 @@ def start_page(page, number, ocr_lang="auto", learner=None):
             ocr_lang = "tam" if sum(script_of(c) == "Tamil" for c in text) > \
                 sum(script_of(c) == "Devanagari" for c in text) else "hin"
     return result, {"image": page_image(page), "lang": ocr_lang}
+
+
+def picture_ink(result, ocr):
+    """How dark the page's pictures are: the ink share of the cleaned page, taken over the part pictures cover (a
+    photo on half a page is as dark as a full-page one)."""
+    cover = result["signals"].get("image_cover", 1)
+    return min(1.0, ocr["quality"].get("ink", 0) / cover) if cover >= 0.2 else ocr["quality"].get("ink", 0)
 
 
 def finish_page(result, ocr=None, learner=None):
@@ -1007,10 +1075,10 @@ def finish_page(result, ocr=None, learner=None):
             page_type = result["type"] = "blank"
             result["reason"] = (f"a scanned page with almost no ink ({ocr['quality']['ink']:.2%}) and no "
                                 "writing PaddleOCR could find: an empty sheet")
-        # A full-page picture with hardly any words is a photo/graphic, not a scanned document
-        elif page_type == "scanned" and ocr["words"] < 15:
+        # A picture with hardly any words that is mostly dark is a photo/graphic; a short typed note is mostly paper
+        elif page_type == "scanned" and ocr["words"] < 15 and picture_ink(result, ocr) >= PHOTO_INK:
             page_type = result["type"] = "image"
-            result["reason"] = (f"full-page picture, but OCR found only {ocr['words']} words "
+            result["reason"] = (f"a picture with only {ocr['words']} words, {picture_ink(result, ocr):.0%} of it dark "
                                 "-> a photo/graphic, not a scanned document")
         if ocr["confidence"] < REVIEW_BELOW and page_type != "blank":
             result["flags"].append(f"low OCR confidence ({ocr['confidence']:.0f}%) - check by hand")
@@ -1177,6 +1245,21 @@ def drop_running_lines(results):
             r["languages"] = page_languages(r["segments"])
             r["route"].append(f"{len(out)} repeating header/footer line(s) left out of the page text")
     return results
+
+
+UNITS = {"bbox": "where text read from the PDF sits: points (1/72 inch) from the page's top left corner",
+         "box": "where text read by OCR sits: pixels of the cleaned page picture the OCR read (its width and height: "
+                "ocr.size), from its top left corner",
+         "size": "letter size in points", "conf": "how sure the reading is, in % (text from the PDF itself: 100)",
+         "language": "language code, e.g. en, hi, ta, zh, fr (hi+en: Hindi with over 30% of its letters in English; "
+                     "the same for ta+en, zh+en); \"-\": could not tell (no letters, or under 40 letters of words in "
+                     "Latin script: a label, a number, a short line)"}
+
+
+def results_file(results, filename):
+    """The results as one file for a person or another program: the file's name, the pipeline's version and what
+    the positions and numbers mean, then the pages."""
+    return {"file": filename, "pipeline_version": VERSION, "units": UNITS, "pages": to_json_ready(results)}
 
 
 def to_json_ready(results):

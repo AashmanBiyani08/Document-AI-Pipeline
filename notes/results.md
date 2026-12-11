@@ -1,11 +1,14 @@
-# Results: accuracy, speed and cost (pipeline 1.8, 10 Dec 2026)
+# Results: accuracy, speed and cost (pipeline 1.9, 11 Dec 2026)
 
 Every number below comes from `python src/evaluate.py`, which reads all 21 test files (79 pages: the 20 samples and
 the 50-page bundle) and compares each result with an answer key. Nothing was typed in by hand. The full numbers are in
 `output/evaluation.json`, and page by page in `output/evaluation_pages.csv` (made by the script, not on GitHub).
 
 Settings: the defaults (Auto OCR ladder, no local-AI re-read, 4 pages read at the same time). Computer: Apple M4,
-10 cores, 16 GB memory.
+10 cores, 16 GB memory. The test was run in a fresh copy of the project, with nothing learned yet (as the project comes
+from GitHub), and with nothing else running on the computer. The 1.8 numbers of 10 Dec were measured in the project
+folder itself, with what this computer had learned from corrections and practice (OCR 95.45% there). Pipeline 1.8
+measured the same way as 1.9 gives the same result on every one of the 79 pages.
 
 ## Accuracy against the plan's targets
 
@@ -13,13 +16,13 @@ Settings: the defaults (Auto OCR ladder, no local-AI re-read, 4 pages read at th
 |---|---|---|---|
 | Page sorting | page type vs `labels.csv`, all 79 pages | set after the first test | 100% (79/79) |
 | Language detection | the languages of each page vs `labels.csv` | 95% | 96.2% (76/79): met |
-| OCR (scans and photos) | letter-by-letter likeness to the 35 typed answer keys | 90% | 95.45%: met (4 pages below 90%) |
+| OCR (scans and photos) | letter-by-letter likeness to the 35 typed answer keys | 90% | 95.39%: met (4 pages below 90%) |
 | Text extraction (normal PDFs) | likeness of the extracted text to the text the sample was made from, 18 text pages | 98% | 99.05%: met |
 | Table extraction, all | cells with the right text in the right row and column, 27 tables | 90% | 94.2% (1,267/1,345 cells): met |
 | ... digital tables | 16 tables | 90% | 100% (834/834) |
 | ... scanned tables | 11 tables | 90% | 84.7% (433/511): **not met** |
 | Personal data | planted values (Aadhaar, PAN, phone, e-mail, bank account, IFSC) found and hidden | reported | 18/18 found and hidden (sample_19 and its 2 copies in the bundle) |
-| Main fields | invoice and statement fields vs `samples/truth/fields.json` | reported | 31 right, 1 close, 0 wrong, 0 missing |
+| Main fields | invoice, statement and ID (KYC) form fields vs `samples/truth/fields.json` | reported | 36 right, 1 close, 0 wrong, 0 missing |
 
 Where the answers come from: the page types and languages were written when the samples were designed
 (`labels.csv`); the OCR answer keys are the sentences the samples were made from (`truth/`); the text and table
@@ -31,15 +34,15 @@ planted in sample_19 (`samples/truth/personal_data.json`).
 
 | | Pages | Time |
 |---|---|---|
-| All 79 pages, 4 at a time | 79 | 174.2 s of reading: 2.21 s a page |
-| Pages read straight from the PDF (no OCR), average | 32 | 1.14 s (slowest 4.77 s) |
-| Pages read with OCR, average | 47 | 11.32 s (slowest 43.12 s) |
+| All 79 pages, 4 at a time | 79 | 176.7 s of reading: 2.24 s a page |
+| Pages read straight from the PDF (no OCR), average | 32 | 0.41 s (slowest 2.90 s) |
+| Pages read with OCR, average | 47 | 10.68 s (slowest 44.14 s) |
 
 The 47 OCR pages are the 37 scanned pages and photos, 2 scanned blank pages, and 8 digital pages the pipeline also
 read with OCR (sample_10 mixed, sample_12 Hindi, sample_13 Hindi and English, sample_17 Tamil, and their copies in the
 bundle). The per-page averages were measured while 4 pages were read at the same time, so a page's time includes
 waiting for the processor. Read on its own, a digital sample takes 0.1 to 0.6 s per file (the "read" lines of the same
-run). The whole test, with drawing the samples again and the scoring, took 180.5 s.
+run). The whole test, with drawing the samples again and the scoring, took 183.0 s.
 
 ## Cost per page
 
@@ -71,7 +74,7 @@ below was checked on the page itself (the cells or characters that differ from t
   *Would fix it:* read again, with digits only, a cell whose column holds numbers everywhere else.
 - *The yellowed Hindi copy* (bundle page 34): 9 of 17 cells; the Hindi half of each cell is lost (see 2).
 
-**2. OCR: 95.45% on average (target met), but 4 of the 35 pages are below 90%**
+**2. OCR: 95.39% on average (target met), but 4 of the 35 pages are below 90%**
 - *Bundle page 34, an old yellowed copy of the Hindi and English sample_13: 65%.* The script check found Latin letters
   on the yellowed page, so the English readers were used; they turn the Hindi words into junk (a Chinese character
   in one cell), and PaddleOCR was 96% sure of them, so the page was not flagged. Its language came out as English
@@ -103,7 +106,7 @@ below was checked on the page itself (the cells or characters that differ from t
   *Would fix it:* find where each document starts inside a bundle (for example "Page 1 of 4" starting again) and look
   for repeated lines within each one.
 
-**5. Main fields: 31 right, 1 close**
+**5. Main fields: 36 right, 1 close**
 - sample_08 (a scanned invoice): the payment terms read "bank transfer wthin 30 days", one letter lost in the scan.
   *Would fix it:* a person's correction of the word, which is learned and used from then on.
 
@@ -115,6 +118,27 @@ below was checked on the page itself (the cells or characters that differ from t
 - A table that runs over two pages stays two tables (sample_05); joining them is not built.
 - On a page with real PDF text, the pictures are read only when the page is sorted as mixed (`pipeline.py`), so the
   text of the red stamp on sample_15, a table page, is not in the results.
+- In the translated PDF, a Hindi or Tamil page whose letters are stored garbled (sample_12, 13, 17) is rebuilt from
+  the picture the OCR read: the translation is real text, but the rest of the page becomes a picture, so its other
+  text can no longer be selected or searched. The report says so for each such page.
+- Tesseract is stopped after 12 s on a page (`TESSERACT_TIMEOUT`), and PaddleOCR reads the page instead. On a page
+  Tesseract can't read (sample_09 page 1: 15.5 s for 12% of the writing) this saves time. The limit is real time, so
+  a much busier or slower computer can reach it on a normal page too. PaddleOCR then reads that page, on average
+  less well (the 9-page benchmark in `notes/decision_log.md`: PaddleOCR alone 90.5%, the whole ladder 95.7%) and
+  sometimes much worse: with the old 6 s limit, a test run made while the computer was also reading and translating
+  other files read bundle page 15 51% right instead of 99.8%. On the test set, normal pages take at most
+  4.8 s (4 pages at a time, nothing else running), so 12 s leaves 2.5 times that. The final test is run with nothing
+  else running.
+- Each piece of text (segment) gets its own language, with the same rule as a page: Latin-script text needs 40 letters
+  of real words. On invoices and forms most pieces are shorter, so they get "-" (could not tell), while the page as a
+  whole has its language.
+
+**Not built**
+- A "how sure" number for the page type: the sorter gives the type and the reason for it, not a probability.
+- A check that tells handwriting from print: handwriting is only met through lines the OCR is unsure about, which go
+  to the handwriting model (TrOCR). On sample_18 PaddleOCR reads the handwriting 94 to 100% sure, so TrOCR is not used.
+- Many files at once on the screen: the screen takes one file at a time; a whole folder is read with `batch.py` from
+  the terminal.
 
 ## Checked by eye, not by the script
 
@@ -138,6 +162,16 @@ same three files:
 
 The shadow of the banner's text also showed just outside the cover: the cover now reaches 20% of the line's height
 past the OCR box (`PAINT_PAD` in `rebuild.py`; it was 10%).
+
+On 11 Dec (pipeline 1.9) four more were made and looked at beside their originals, after the changes to scanned
+tables, to pages whose letters are stored garbled, and to joining scan lines (`notes/decision_log.md`):
+
+| Sample | Into | Parts written | Seen |
+|---|---|---|---|
+| sample_08 (a scanned invoice) | Hindi | 19 | every table cell in its place, with the numbers in their columns; the title, the address, "Bill to" and the dates each on their own; the "1" in the # column that OCR read as "A:" is written "अ:" (see 1 above) |
+| sample_12 (a Hindi report whose letters are stored garbled) | English | 13 | rebuilt from the picture the OCR read, as the report says; each paragraph whole, the title apart in bigger letters; some English lines are longer than the Hindi ones and reach the right edge of the page |
+| sample_17 (a Tamil report whose letters are stored garbled) | English | 11 | each paragraph whole; "Annual Report 2026" apart from the paragraph under it; the AI wrote the society's name மருதம் (Marutham) as "Martam" |
+| sample_13 (a Hindi and English order whose letters are stored garbled) | English | 10 | the table's cells in place, with the numbers in their columns ("चावल (Rice)" → "Rice"); the line that is mostly English with one Hindi sentence now has that sentence translated ("Please ensure delivery by December 5th"); the header cell "सामान / Item" came out as "Item/ Goods" in very small letters: the translation is fitted into the box OCR found around the words (210 pixels wide), not into the whole cell (504); header cells OCR read badly ("मात्रा / Qty" as "wat / ty") are kept as they were |
 
 On the screen (screen test `app_light`: sample_14 into English, sample_10 into Hindi), 🔦 Highlight matching parts is
 on when there are parts to match. For the scan, the original is shown as the straightened picture the OCR read, with

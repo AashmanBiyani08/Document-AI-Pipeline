@@ -736,3 +736,150 @@ statement sample_05 and its two bundle copies. That is a real account number pat
   miss it (text extraction 97.17% on sample_17; 100% with those characters taken out).
 - A header or footer is set aside only when it repeats on 60% of a file's pages, so inside a bundle of many documents
   it stays in the text (bundle pages 36 to 39: 97.15%; the same pages as their own file: 100%).
+
+## 2026-12-11 - Pipeline 1.9: fixes from checking every feature against the plan
+
+Every feature was checked against `Plan.docx` and the whole pipeline was tested again, in scratch copies of the
+project (the real `data/` folder was not touched). What was found and changed:
+
+**Translated PDFs (step 7)**
+- *Scanned tables keep their columns* (`_picture_jobs`, `_scan_prose`, `_grids`, `_cells` in `rebuild.py`). A part of
+  a scan is now written row by row, and a row read in pieces cell by cell, unless it is running text: two or more
+  rows, each read as one piece, every row but the last at least 75% as wide as the paragraph (`PROSE_FILL`) and long
+  enough to be a sentence. Tesseract often reads a table row as one line across its cells; such a line is now cut at
+  the table's column rules (the ruled-table finder of 1.8), so a cell's translation no longer covers the numbers
+  beside it (sample_08 into Hindi: each cell in place, the numbers in their columns, the title apart).
+- *Hindi and Tamil pages whose letters are stored garbled* (sample_12, 13, 17) were already read by OCR, but the
+  translated PDF kept them as they were. They are now rebuilt from the picture the OCR read, like a scan: the
+  translation is real text, the rest of the page becomes a picture, and the report says so. A page counts as garbled
+  when more than 5% of its Hindi/Tamil words are garbled (`GARBLED_PAGE`: the cut the OCR decision already used, now
+  one named constant).
+- *Scan lines joined into paragraphs* (`parts_of`, `long_line`, `runs_on` in `translate.py`):
+  - only real words are counted (a "-" or "|" had counted as a word, so a heading joined the paragraph below it);
+  - a long line is 8 words, or 5 in Tamil (`LONG_IN`): on the test set's scans a Tamil word has 8.5 letters on
+    average, an English one 5.0 and a Hindi one 4.2, so a wrapped Tamil line holds only 5 or 6 words and was never
+    joined;
+  - zero-width joiners at a line's end are ignored;
+  - a line read in pieces (a table row or a form line, whose pieces are joined by two spaces) never joins;
+  - a line more than 1.2x as tall as the line above starts something new (`TALLER`). Wrapped lines measured at most
+    1.09x as tall as the line above; a title, 1.31x. Measured again after the change: on sample_08 the address no
+    longer joins the title, and the paragraphs of sample_09, 12, 14 and 17 still join.
+  - The size check in `_scan_prose` was dropped. The last line of a Hindi paragraph measured 0.64 to 0.74x the height
+    of the line above, so it had split paragraphs.
+- *A sentence in another language inside a part* (`mixed_sentences` in `translate.py`). A part is kept when its main
+  language is already the target. Found by looking at sample_13 translated into English: the line "This order is for
+  the November 2026 restock of the Indore store. कृपया डिलीवरी 5 दिसंबर से पहले करें। Please call before delivery." is
+  mostly English, so its Hindi sentence stayed in Hindi. Such a part is now cut at its sentence ends, and only the
+  sentences in another language are translated; the rest is kept as it is, and the pieces are put back in their
+  order. A part without a whole sentence in another language (a bilingual title such as "मासिक ऑर्डर / Monthly
+  Order") is kept whole, as before.
+- *A person's saved correction in the translated PDF* (`BY_PERSON` in `rebuild.py`; a bug from before 1.9). A
+  translation a person typed is used again in later runs, labelled "reused: a person's correction". The translated
+  PDF only checked for "corrected by a person", the label of a correction typed in the same run. So on a later run,
+  a corrected part that is a table row of a scan, or a PDF part of several short lines, was translated again piece by
+  piece by the AI, and the person's text was not in the PDF. Both labels now count. Test (sample_08 into Hindi, the
+  table's header row corrected, then translated again by a new translator): the person's text is in the PDF; with
+  the old code it was not.
+- *One letter size for the ordinary lines of a scan.* The rule was already there: a part whose rows are within 30% of
+  the page's usual row height is written at the usual size, and headings keep their own. It is now a named constant
+  (`SAME_SIZE` in `rebuild.py`), and it was checked by measuring: on the 8 scanned samples, ordinary rows are 0.80 to
+  1.27x the usual height, titles 1.35 to 1.62x.
+
+**Reading and sorting (`pipeline.py`)**
+- *Searchable scans* (a scan with an invisible text layer from the scanner's own OCR, often with wrong words).
+  `measure` now counts invisible letters apart (text drawn invisibly, or fully see-through), so such a page is sorted
+  as scanned and read again with OCR. Its reason says how many stored letters were invisible. Edge test: all 10 words
+  were found once each, and the scanner's wrong word is no longer used.
+- *Text drawn as outlines* (shapes with no letters, as some print shops and forms make them) was sorted blank.
+  `check_sort` now sends a page with no letters and no pictures, but with drawn shapes, to OCR (edge test: 10 of 10
+  words). `check_sort` runs after the learned sorter too, and a page with no letters is never sorted text, table or
+  mixed.
+- *Photos* (`PHOTO_INK`, `picture_ink`). A scanned page with fewer than 15 words counts as a photo or graphic only
+  when at least a quarter of its picture is dark. Measured: the test set's photo is 66% dark, documents at most 10%.
+  Before, every scanned page with fewer than 15 words was called a photo, so a typed 3-line note or a one-line label
+  was too (edge test: both are now scanned documents, and the photo on sample_11 page 4 is still a photo).
+- The clean-up step's message gives an example from the page itself.
+- *Tesseract's time limit* (`TESSERACT_TIMEOUT`, 6 s -> 12 s). Tesseract is stopped after a set time, because on a
+  page it can't read it grinds and still fails; the page then goes to PaddleOCR. The limit is real time, so a busy
+  computer reaches it sooner. A 1.8 test run made today while the computer was also reading four samples and
+  translating them with the local AI gave OCR 94.01% instead of 95.39%: bundle page 15, a sideways scan that
+  Tesseract reads 99.77% right, came out 51.39% right. Stopping Tesseract on that page on purpose gives exactly
+  51.39% (route "Tesseract 0% -> PaddleOCR 99%"), so the limit was the cause.
+  - Every Tesseract call of the final test was timed (4 pages at a time, nothing else running, load average at most
+    3.3 on 10 cores): 72 calls. The slowest normal one took 4.8 s; page 15 took 3.8 s (1.2 s when read alone).
+  - Two calls reached the 6 s limit, both on sample_09's very poor scan (page 1; bundle page 17 is a copy). Given
+    120 s, Tesseract takes 15.5 s there and its lines cover 12% of the writing; PaddleOCR reads the page 91% right
+    either way. So the limit is needed, but 6 s left normal pages too little room.
+  - 12 s is 2.5x the slowest normal page, and still stops Tesseract on that scan.
+  - A step stopped by the limit now says so in the route ("Tesseract stopped after 12 s (no reading)") instead of
+    "Tesseract 0%".
+
+**Screen (`app.py`) and dashboard**
+- The main tabs and a page's tabs stay on the tab that was open after a button is pressed (before, the screen jumped
+  back to the first tab).
+- Teach: a saved correction shows in the sidebar at once, and the box stays open with its message.
+- The translated PDF warns when nothing could be written into it, and opens the list of reasons.
+- "Translate into" first offers a language the document is not all in.
+- The dashboard prints "- (none yet)" instead of "None s" before any page of a kind is logged.
+
+**Gaps in the plan, filled**
+- Every segment has a language (`detect_language`; "-" when there is too little text to tell), and text from the
+  PDF has a letter size (`size`: the size most of the block's letters are printed in).
+- The results file (`results_file`) holds the file name, the pipeline version and what each number means (`units`:
+  PDF points or pixels of the cleaned picture, letter size, confidence, language), then the pages. It is used by both
+  JSON downloads on the screen and by `batch.py`. The cache keeps the plain list of pages.
+- The quick summary's key sentences leave out table rows: a line whose words are 60% or more words of the
+  document's table cells (`TABLE_ROW`). On the 13 samples with tables, sentences measured 0 to 47% table words and
+  table rows 67 to 100%.
+- Main fields of ID (KYC) forms: Name, Date of birth, Aadhaar, PAN, Date. An ID number is taken only when the masking
+  step recognises it after its label, and it is shown hidden (all but the last 4), as the masked copy shows it.
+  Labels for another person's or a bank's name ("Father's name", "Name of the bank") are read so their value is not
+  taken for the person's name. The answer key for sample_19 comes from `make_samples.py`.
+- The messages shown when the local AI is missing were already plain (what to install or run), so they were left as
+  they were.
+
+**Tests (11 Dec, fresh scratch copies)**
+- Every feature run once on the samples: 20 of 20 pass. The handwriting check was changed. On sample_18, PaddleOCR
+  is 94 to 100% sure of every handwritten line (the same in 1.8), so no line needs the handwriting model. The check now
+  also reads a small, blurred copy of the receipt photo, where TrOCR re-read 12 unsure lines and improved 3.
+- Unusual files: 15 of 16 pass (file names, TIFF, transparent PNG, sideways and upside-down scans, a 69-megapixel
+  picture, a searchable scan, outlined text, form fields, a landscape table, photo types, a missing AI model). The
+  16th, "Tesseract only" on the noisy scanned invoice, finds 3 of 5 key words at 62% sure, so the page is flagged;
+  Auto and PaddleOCR find all 5.
+- Screen tests: Teach (save, see it in the sidebar, take it back) and the shared link's access code both pass.
+- After the sentence-in-another-language fix: the translation check passes again (a second run reuses every part),
+  and so does the translated PDF check (sample_10 and sample_08 into Hindi); sample_13 into English now writes 10
+  parts, with the Hindi sentence of the mixed line in English.
+- After the time-limit and saved-correction fixes, all again in fresh copies: the final test, with the same result on
+  all 79 pages as before them (the table below is this last run); every feature, 20 of 20; unusual files, 15 of 16
+  (the same "Tesseract only" case, still 3 of 5 key words at 62%); both screen tests pass.
+
+**Measured (11 Dec, `python src/evaluate.py` in a fresh copy of the project, nothing learned, nothing else running)**
+| Measure | Plan target | Result |
+|---|---|---|
+| Page sorting | set after the first test | 79/79 |
+| Languages | 95% | 96.2% (76/79) |
+| OCR, 35 answer keys | 90% | 95.39% |
+| Text extraction, 18 normal PDF pages | 98% | 99.05% |
+| Tables, all cells | 90% | 94.2% (1,267/1,345): digital 100% (834/834), scanned 84.7% (433/511) |
+| Personal data planted in sample_19 and its 2 bundle copies | reported | 18/18 found and hidden |
+| Main fields | reported | 36 right, 1 close, 0 wrong, 0 missing (the 5 new ID-form fields all right) |
+| Speed, 79 pages read 4 at a time | reported | 176.7 s, 2.24 s a page (no OCR: 0.41 s a page; OCR: 10.68 s) |
+| Cost per page | reported | ₹0: no paid service is called |
+
+The 1.8 code, measured the same way, gives the same result on every one of the 79 pages, so on the test set today's
+changes moved no reading result. They change what is done with it (translated PDFs, fields, the summary, the results
+file), and how unusual files (the edge tests) and a busy computer are handled. The
+10 Dec table above said OCR 95.45%: that run was made in the project folder itself, with what this computer had
+learned. From now on the final test is run in a fresh copy, so anyone can get the same numbers from GitHub.
+
+A first 1.8 run, made while the computer was also reading and translating other files, gave OCR 94.01%: Tesseract's
+time limit stopped it on bundle page 15 (see "Tesseract's time limit" above, now fixed).
+
+**Known limits still open** (besides those of 1.8, in `notes/results.md`)
+- In a translated scan, a cell's translation is fitted into the box OCR found around its words, not the whole cell,
+  so a longer translation is written small ("Item/ Goods" on sample_13).
+- Tesseract's limit is still real time: on a computer more than 2.5x slower than this one reading 4 pages at a time
+  (a slower machine, or this one very busy), a normal page can reach it and is then read by PaddleOCR alone.
+- Not built: a "how sure" number for the page type, a check that tells handwriting from print, and many files at
+  once on the screen (a whole folder is read with `batch.py` from the terminal).

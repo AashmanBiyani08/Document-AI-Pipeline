@@ -81,8 +81,22 @@ def personal_data(text):
     return mask.kinds(text)
 
 
-def key_sentences(text, n=3):
+TABLE_ROW = 0.6  # a line whose words are mostly (60%+) words of the document's table cells is a table row, not a sentence
+#                 (measured on the 13 samples with tables: sentences 0-47% table words, table rows 67-100%)
+
+
+def _words(text):
+    return re.findall(r"\w+", text.lower())
+
+
+def key_sentences(text, n=3, table_words=frozenset()):
+    """The n sentences that best stand for the text (they share its most frequent words). Table rows are left out:
+    table_words, the words of every table cell (see summarize)."""
     sentences = [s.strip() for s in re.split(r"(?<=[.!?।。])\s+|\n", text) if len(s.split()) >= 6]
+    def table_row(sentence):
+        ws = _words(sentence)
+        return sum(w in table_words for w in ws) >= TABLE_ROW * max(1, len(ws))
+    sentences = [s for s in sentences if not table_row(s)]
     if not sentences:
         return []
     words = [w for w in re.findall(r"\w+", text.lower()) if w not in STOP and len(w) > 2 and not w.isdigit()]
@@ -122,7 +136,8 @@ def summarize(results, filename):
     return {"file": filename, "doc_type": doc_type, "title": title[:100], "overview": overview,
             "facts": key_facts(results), "fields": fields.extract(results, doc_type),
             "personal_data": personal_data(full),
-            "key_sentences": key_sentences(full)}
+            "key_sentences": key_sentences(full, table_words=frozenset(
+                w for r in results for t in r["tables"] for row in t["rows"] for cell in row for w in _words(cell or "")))}
 
 
 def for_ai(results):

@@ -15,7 +15,7 @@ Final test results, speed, cost and where it still fails: `notes/results.md` · 
 ```
 PDF / image ─▶ 1 Intake ─▶ 2 Sort page ─┬─ text / table ─▶ read text + tables straight from the PDF (exact, instant)
                                         ├─ scanned / photo / garbled ─▶ OpenCV clean-up ─▶ OCR ladder:
-                                        │      Tesseract ─(unsure, or part of the page unread)─▶ PaddleOCR
+                                        │      Tesseract ─(unsure, stopped after 12 s, or part of the page unread)─▶ PaddleOCR
                                         │      ─(unsure lines)─▶ TrOCR handwriting
                                         │      ─(optional)─▶ local AI re-reads the page ─▶ flag for a person
                                         │      ruled tables: OpenCV finds the grid, each word read goes in its cell
@@ -43,7 +43,7 @@ Speed: on a computer 4 pages are read (OCR) at the same time, in threads; PDF wo
 | `src/local_ai.py` | the local AI models (through Ollama): setup, AI summary, re-reading hard pages |
 | `src/translate.py` | translation (step 6), with the local AI |
 | `src/rebuild.py` | the translated PDF in the original layout (step 7) |
-| `src/fields.py` | the main fields of invoices, bank statements and lorry receipts (bilty), with checks |
+| `src/fields.py` | the main fields of invoices, bank statements, lorry receipts (bilty) and ID (KYC) forms, with checks (ID numbers are shown hidden, all but the last 4) |
 | `src/mask.py` | finds personal data and hides it (text and a PDF copy) |
 | `src/export.py` | results as Excel (.xlsx) and Word (.docx) |
 | `src/heatmap.py` | the page coloured by how sure each line is |
@@ -84,6 +84,15 @@ A file that can't be used (empty, damaged or cut short, another kind of file ren
 password) gets a plain message saying what is wrong, and the Run button stays greyed out. A page that breaks while
 being read is flagged "check it by hand" and the rest of the document is still read.
 
+**The results file** (⬇ Download results (JSON) on the screen, or `output/batch/NAME.json` from `batch.py`) holds
+`file`, `pipeline_version`, `units` and `pages`. `units` says what each number means: `bbox` is where text read from
+the PDF sits, in points from the page's top left corner; `box` is where text read by OCR sits, in pixels of the cleaned
+page picture (its size is in `ocr.size`); `size` is the letter size in points; `conf` is how sure the reading is (%);
+`language` is a code such as en or hi, or "-" when there was too little text to tell. Each page has its type and why
+(`type`, `reason`), the measurements it was sorted by (`signals`), its final text, its languages, its segments (each
+piece of text with its source, place, confidence and language), its tables as rows, its flags (what to check by hand)
+and its route (every step taken).
+
 ## Local AI (free, on your own computer)
 Two open AI models run on your own computer through [Ollama](https://ollama.com): free, they work offline, and
 the document never leaves the computer.
@@ -105,7 +114,7 @@ Ollama cannot load it. `--setup` installs the models as llama.cpp files from Hug
 - **Translation** (`src/translate.py`, the **🌐 Translate** button, `batch.py --translate`): each page is cut into
   parts (a PDF paragraph, or a line of a scan; scan lines of one paragraph are joined so the model sees whole
   sentences). Parts already in the target language and parts with no words (amounts, dates, codes) are kept as they
-  are; translations are saved in `data/translations.jsonl` and reused; every number in the original must still be in
+  are (a whole sentence in another language inside such a part is still translated); translations are saved in `data/translations.jsonl` and reused; every number in the original must still be in
   the translation, otherwise it tries again and then flags the part for a person. A translation can be corrected by
   hand (✏️ Side by side, under each page): the correction is used from then on, in any document, and **forget** in
   the sidebar takes it back.

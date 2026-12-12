@@ -34,7 +34,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.9"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.9.1"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -141,6 +141,8 @@ def measure(page):
     (letters drawn invisible over the picture) is counted apart as "hidden_chars". "drawings" (drawn shapes) is
     counted only on a page with no letters and no pictures, where it is the one sign of writing (text as outlines)."""
     text = page.get_text()
+    # PyMuPDF's table finder: its layout check (pymupdf_layout, installed with PyMuPDF 2.2) marks where tables are, and
+    # only tables there are kept; a table's cells come from its ruling lines, or from where its words sit if it has none
     tables = [t for t in page.find_tables().tables if t.row_count >= 2 and t.col_count >= 2]
     hidden = sum(1 for span in page.get_texttrace() if span["type"] == 3 or span["opacity"] == 0
                  for ch in span["chars"] if not chr(ch[0]).isspace()) if text.strip() else 0
@@ -161,9 +163,9 @@ def sort_page(m):
         return "scanned", f"almost no text ({m['chars']} chars) and {m['image_cover']:.0%} covered by a picture"
     if m["image_cover"] >= 0.2:
         return "mixed", f"real text ({m['chars']} chars) plus pictures covering {m['image_cover']:.0%}"
-    if m["tables"]:
-        return "table", f"{m['tables']} table grid(s) found by their ruling lines"
-    return "text", f"{m['chars']} chars of real text, no pictures, no table grid"
+    if m["tables"]:  # (found with or without ruling lines: see measure)
+        return "table", f"{m['tables']} table(s) found: text set out in rows and columns"
+    return "text", f"{m['chars']} chars of real text, no pictures, no table"
 
 
 def check_sort(signals, page_type, reason):
@@ -1023,7 +1025,7 @@ def start_page(page, number, ocr_lang="auto", learner=None):
               "page_size": [round(page.rect.width, 1), round(page.rect.height, 1)],
               "route": [], "blocks": [], "tables": [], "ocr": None, "flags": []}
 
-    if page_type in ("text", "table", "mixed"):  # pages with real text: text and ruled tables read straight from the PDF
+    if page_type in ("text", "table", "mixed"):  # pages with real text: text and tables read straight from the PDF
         result["route"].append("PyMuPDF text")
         result["blocks"] = extract_blocks(page, tables)
         if tables:  # also on mixed pages (a picture next to a table): the table is exact text, not a picture

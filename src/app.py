@@ -19,10 +19,12 @@ import streamlit as st
 
 SRC = Path(__file__).resolve().parent
 # Streamlit Community Cloud puts the new files in place after a push but keeps the modules it had already imported, so
-# a new app.py could run with an old learning.py (ImportError). If one of our files changed since it was imported:
-# import them all again, and empty the caches (models and results made by the old code).
-OWN = ("pipeline", "local_ai", "summary", "learning", "translate", "rebuild", "mask")
-CODE_STAMP = tuple((SRC / f"{name}.py").stat().st_mtime for name in OWN)
+# a new app.py could run with an old learning.py (ImportError) or an old fields.py (old results). If any of our files
+# changed since it was imported: import them all again, and empty the caches (models and results made by the old code).
+# "All" is every .py file in src/, listed when the app runs, so a file added later is covered too (but not app.py:
+# Streamlit runs it as the main script, it is not imported).
+OWN = sorted(p.stem for p in SRC.glob("*.py") if p.stem != "app")
+CODE_STAMP = tuple((name, (SRC / f"{name}.py").stat().st_mtime) for name in OWN)
 if "pipeline" in sys.modules and getattr(sys.modules["pipeline"], "CODE_STAMP", None) != CODE_STAMP:
     for name in OWN:
         sys.modules.pop(name, None)
@@ -903,7 +905,7 @@ def show_page(r):
         with st.expander("How it was sorted and read"):
             st.markdown(f"**Why {r['type']}:** {r['reason']}")
             sg = r["signals"]
-            st.caption(f"Signals → chars: {sg['chars']} · image cover: {sg['image_cover']:.0%} · table grids: "
+            st.caption(f"Signals → chars: {sg['chars']} · image cover: {sg['image_cover']:.0%} · tables: "
                        f"{sg['tables']} · garbled words: {sg['garbled_share']:.0%}")
             st.markdown("**Route:** " + (" → ".join(r["route"]) or "nothing to extract"))
             if r.get("running"):

@@ -883,3 +883,33 @@ time limit stopped it on bundle page 15 (see "Tesseract's time limit" above, now
   (a slower machine, or this one very busy), a normal page can reach it and is then read by PaddleOCR alone.
 - Not built: a "how sure" number for the page type, a check that tells handwriting from print, and many files at
   once on the screen (a whole folder is read with `batch.py` from the terminal).
+
+## 2026-12-12 - Pipeline 1.9.1: every file read again after a push, a truer reason for table pages
+
+**The online demo kept an old `fields.py` after the 1.9 push** (ID forms showed only their date until the app was
+rebooted). The check in `app.py` (see "Online demo stopped after a push", 2026-12-08) imported again only the 7 files
+on its list: `pipeline`, `local_ai`, `summary`, `learning`, `translate`, `rebuild`, `mask`. `fields`, `compare`,
+`dashboard`, `export`, `heatmap` and `pictures` came later and were never put on the list, so after a push they stayed
+as they were, and `summary`, imported again, picked up the old `fields`.
+*Fix:* the list is now every `.py` file in `src/` but `app.py`, read when the app runs, so a file added later is
+covered without anyone having to add it.
+*Tested* with Streamlit's own test runner (one process, like the online server) in scratch copies: after `fields.py`,
+`compare.py` or `pipeline.py` changed, and after a file was added to `src/` and taken away again, all 13 of our
+modules were imported again, with no error on the screen; with nothing changed, none were. The same in online-demo
+mode (`PUBLIC_DEMO=1`). The 1.9 code, tested the same way, imported nothing again after `fields.py` or `compare.py`
+changed, and kept 6 old modules after `pipeline.py` changed.
+
+**A table page's reason said "table grid(s) found by their ruling lines"**, also on sample_06, whose table has no
+lines (the page has no drawn shapes at all). PyMuPDF 2.2's table finder first runs its layout check (the
+`pymupdf_layout` package, which PyMuPDF 2.2 installs with itself). It marks where tables are, and only tables there
+are kept; a table's cells come from its ruling lines, or from where its words sit when it has none. Without the
+layout check, no table is found on sample_06. Of the 18 table pages in the sample PDFs and the bundle, 16 have
+ruling lines and 2 (sample_06 and its copy, bundle page 2) do not.
+*Fix:* the reason now reads "1 table(s) found: text set out in rows and columns"; a text page's "no table grid" is
+now "no table", and the signals line on the screen says "tables" for "table grids".
+*Checked* on all 79 pages of the test set: every page gets the same type as with 1.9, and only these two reasons'
+wording changed (36 pages).
+
+**Version 1.9.1.** A page's reason is part of its results, so the version goes up, and results that 1.9 saved on this
+computer are not reused (they are made again once). Nothing the final test measures changed (it does not use the
+reason), so the 11 Dec numbers (1.9) stand.

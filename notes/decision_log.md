@@ -913,3 +913,30 @@ wording changed (36 pages).
 **Version 1.9.1.** A page's reason is part of its results, so the version goes up, and results that 1.9 saved on this
 computer are not reused (they are made again once). Nothing the final test measures changed (it does not use the
 reason), so the 11 Dec numbers (1.9) stand.
+
+## 2026-12-13 - Pipeline 1.9.2: a value read surely beats an unsure scrap in the main fields
+
+**On a scanned form, a 2-letter scrap read 30% sure became a field's value.** Re-running the private business photos
+(kept out of the repo) on 1.9.1 gave one field fewer right than on 10 Dec: on one lorry receipt the Consignor came out
+as a 2-letter scrap instead of the printed name. The reading was the same as on 10 Dec apart from 3 small pieces read
+27-35% sure, added by the step from 1.8 that reads a table cell the reading skipped again with the table's lines
+erased. One of them sat just to the right of a printed "Sender's" label, and "sender" is one of the Consignor labels.
+When a field is found in more than one place, `extract` took the nearest place: a value in the label's own piece of
+text, then the piece to its right, then the pieces below. So the scrap to the right of "Sender's" beat the printed
+name below "CONSIGNOR:"; how sure OCR was of each value played no part in the choice.
+*Fix:* of the places a field was found, a value OCR read surely now comes before one it was unsure of, and only then
+does the nearest place win. "Unsure" is the limit the app already uses to mark a value "check it" (`UNSURE`, 80%), so
+there is no new limit. A value that did not come from OCR (a PDF with real text) is never unsure, so digital PDFs are
+not affected; and an unsure value that is the only one found is still used, marked "check it".
+*Tested* in scratch copies:
+- the samples' answer key (`python src/fields.py --score`): 36 of 37 right, 1 close, 0 wrong, 0 not found, the same
+  with 1.9.1 and 1.9.2, and the same as in the 11 Dec final test;
+- every main field of the 20 samples (each sample read once, its results given to both versions): 45 fields, none
+  different in value, "check it" mark or note;
+- the private business photos, on both their 10 Dec and their 1.9.1 readings: the Consignor is right again, and no
+  other field found changed (neither its value nor its "check it" mark);
+- a made-up form with the same pattern: 1.9.1 takes the scrap, 1.9.2 the printed name. With only an unsure
+  handwritten value on the form, both still find it and mark it "check it".
+
+**Version 1.9.2.** The main fields are part of what the app shows and exports, so the version goes up. Nothing else
+the final test measures uses this code, and the fields score did not change, so the 11 Dec numbers (1.9) stand.

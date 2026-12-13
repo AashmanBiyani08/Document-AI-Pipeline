@@ -34,7 +34,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.9.1"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.9.2"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...

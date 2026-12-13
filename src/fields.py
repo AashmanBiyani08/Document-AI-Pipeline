@@ -12,8 +12,10 @@ fields.py - the main fields of a document, found on this computer (free, instant
 How: every field has the labels that real forms print before it (English, Hindi, Chinese) and the kind of
 value that must follow it (a date, an amount, a GSTIN ...). The value is taken from the same line after the
 label (up to the next label), or from the next line when the label stands alone. A row of labels followed by a
-row with as many parts is read as columns. A value that does not look right for its kind is not used: a field
-that is not found is left out, never guessed.
+row with as many parts is read as columns. On a scan or photo, the value can also be the piece of text beside or
+below the label. A value that does not look right for its kind is not used: a field that is not found is left
+out, never guessed. When a field is found in more than one place, a value OCR read surely beats one it was unsure
+of (below UNSURE: a smudge or a scrap of a line can be read as letters), and then the nearest place wins.
 
 Checks, where a document allows one:
   * GSTIN   its last character is a check digit (the official GST formula), so a misread character is caught;
@@ -409,6 +411,12 @@ def _confidence(results, page, value):
     return max(found) if found else None
 
 
+def _unsure(results, page, value):
+    """OCR read the piece of text a value came from with less confidence than UNSURE (not from OCR: not unsure)."""
+    conf = _confidence(results, page, value)
+    return conf is not None and conf < UNSURE
+
+
 def _table_columns(results, names, cand):
     """Tables whose header cell is a label: the first good value below it in that column."""
     for r in results:
@@ -522,7 +530,10 @@ def extract(results, doc_type):
     cand = _candidates(lines, names)
     _by_position(results, names, cand)
     _table_columns(results, names, cand)
-    best = {n: min(c) for n, c in cand.items() if n in names}
+    # of the places a field was found: a value OCR read surely before one it was unsure of (a scrap read at 30% to the
+    # right of a "Sender's" label must not beat the printed name under "CONSIGNOR:"), then the nearest place (in the
+    # label's own piece, to its right, below it, the text lines), the label's preference, the order on the page
+    best = {n: min(c, key=lambda v: (_unsure(results, v[4], v[3]), v)) for n, c in cand.items() if n in names}
     out = []
     for name in names:
         if name in best:

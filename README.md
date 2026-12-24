@@ -16,7 +16,7 @@ Final test results, speed, cost and where it still fails: `notes/results.md` · 
 PDF / image ─▶ 1 Intake ─▶ 2 Sort page ─┬─ text / table ─▶ read text + tables straight from the PDF (exact, instant)
                                         ├─ scanned / photo / garbled ─▶ OpenCV clean-up ─▶ OCR ladder:
                                         │      Tesseract ─(unsure, stopped after 12 s, or part of the page unread)─▶ PaddleOCR
-                                        │      ─(unsure lines)─▶ TrOCR handwriting
+                                        │      ─(unsure lines)─▶ handwriting: IndicOCR for Hindi (optional), TrOCR for English
                                         │      ─(optional)─▶ local AI re-reads the page ─▶ flag for a person
                                         │      ruled tables: OpenCV finds the grid, each word read goes in its cell
                                         └─ mixed ─▶ both
@@ -94,20 +94,22 @@ piece of text with its source, place, confidence and language), its tables as ro
 and its route (every step taken).
 
 ## Local AI (free, on your own computer)
-Two open AI models run on your own computer through [Ollama](https://ollama.com): free, they work offline, and
-the document never leaves the computer.
+Two open AI models, and a third if you add it, run on your own computer through [Ollama](https://ollama.com): free,
+they work offline, and the document never leaves the computer.
 
 | Model | Used for |
 |---|---|
 | **TranslateGemma 4B** (Google: Gemma 3 trained for translation, 55 languages) | 🌐 Translate every page into English, Hindi, Tamil, Chinese, French, Spanish or German |
 | **Qwen3-VL 4B** (Qwen team: also reads pictures; Apache 2.0 licence) | AI summary, and re-reading pages the OCR ladder is still unsure about |
+| **IndicOCR 0.8B** (optional. Built with IndicOCR from Bodhan AI / AI4Bharat; Indic Open Model License 1.0) | Hindi handwriting: lines of a scan the readers are unsure about |
 
 One-time setup (Mac):
 ```
 brew install ollama
 python src/local_ai.py --setup    # downloads both models once (5.5 GB), checks them, adds them to Ollama
 ```
-Only one of them: `--setup translation` (2.5 GB) or `--setup assistant` (3 GB). The demo screen starts Ollama by
+Only one of them: `--setup translation` (2.5 GB) or `--setup assistant` (3 GB). The Hindi handwriting model is added
+with `--setup handwriting` (0.9 GB). The demo screen starts Ollama by
 itself. (Not `ollama pull translategemma:4b`: Ollama's own copy is packaged for its older engine, and current
 Ollama cannot load it. `--setup` installs the models as llama.cpp files from Hugging Face instead.)
 
@@ -123,8 +125,11 @@ Ollama cannot load it. `--setup` installs the models as llama.cpp files from Hug
 - **Re-reading hard pages** (switch in the sidebar): when Tesseract, PaddleOCR and TrOCR are still below 75% sure,
   Qwen3-VL reads the page picture. It gives no confidence score, so such pages keep a "check important values by
   hand" note.
+- **Hindi handwriting** (works by itself once the model is added): when PaddleOCR is unsure of a line, IndicOCR reads
+  it again, and its reading is kept only if it is clearly surer. It also reads printed Hindi on pages read as English.
+  It can still misread a name into another real-looking one, so whatever it reads is marked "check it".
 
-Memory while in use: about 3 GB for the translator, about 6 GB for Qwen3-VL. When the app starts Ollama itself
+Memory while in use: about 3 GB for the translator, about 6 GB for Qwen3-VL, about 1.3 GB for IndicOCR. When the app starts Ollama itself
 (the usual case), only one model is kept in memory at a time; a model is let go after 5 minutes without use.
 Not available in the online demo.
 
@@ -133,7 +138,7 @@ Live at **https://document-ai-pipeline.streamlit.app**. The app is hosted from t
 and `packages.txt` (Tesseract and its languages) and runs `src/app.py`. Online it runs in **demo mode**:
 - uploaded files are processed and never stored; visitors cannot teach the system (no one changes results for others);
 - up to 10 pages and 25 MB per file;
-- the TrOCR handwriting model is left out (memory limit of the free host); PaddleOCR still reads handwriting;
+- the handwriting models (TrOCR, IndicOCR) are left out (memory limit of the free host); PaddleOCR still reads handwriting;
 - the local AI (translation and the translated PDF, AI summary, ask your document, re-reading hard pages) is
   switched off: its models need a few GB of memory, more than the free host has;
 - it sleeps after 12 hours without visitors; anyone opening the link can wake it (takes a minute or two).

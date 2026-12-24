@@ -1,16 +1,18 @@
 """
 local_ai.py - the project's AI models, run by Ollama: free, on this computer, nothing leaves it, works offline.
 
-Ollama (https://ollama.com) runs open AI models on your own computer. This project uses two:
+Ollama (https://ollama.com) runs open AI models on your own computer. This project uses two, and a third if you add it:
   * TranslateGemma 4B (Google; 55 languages)       - translation (translate.py)
   * Qwen3-VL 4B (Qwen team; also reads pictures)   - the AI summary, and re-reading pages the OCR ladder is
                                                      still unsure about (pipeline.py)
+  * IndicOCR 0.8B (Bodhan AI / AI4Bharat; optional) - Hindi handwriting, one unsure line at a time (pipeline.py)
 
 One-time setup on a Mac:
     brew install ollama
     python src/local_ai.py --setup                 # both models, downloaded once (5.5 GB), checked, added to Ollama
     python src/local_ai.py --setup translation     # only the translator (2.5 GB)
     python src/local_ai.py --setup assistant       # only the summary / page-reading model (3 GB)
+    python src/local_ai.py --setup handwriting     # + the Hindi handwriting model (0.9 GB), not part of plain --setup
 
 The models come from Hugging Face as llama.cpp files (GGUF, 4-bit) and are checked against their fingerprints.
 (Not `ollama pull translategemma:4b`: Ollama's own copy is packaged for its older engine, and Ollama 0.40
@@ -24,9 +26,11 @@ Not available in the online demo: the free server has far too little memory for 
 
 import base64
 import hashlib
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,6 +44,8 @@ HOST = os.environ.get("OLLAMA_HOST", "127.0.0.1:11434")
 HOST = HOST if HOST.startswith("http") else "http://" + HOST
 TRANSLATE_MODEL = os.environ.get("TRANSLATE_MODEL", "translategemma-gguf:4b")
 ASSISTANT_MODEL = os.environ.get("ASSISTANT_MODEL", "qwen3-vl-gguf:4b")
+HANDWRITING_MODEL = os.environ.get("HANDWRITING_MODEL", "indic-ocr-gguf:0.8b")
+HANDWRITING_CREDIT = "Built with IndicOCR from Bodhan AI / AI4Bharat"   # its licence asks for this line on the screen
 KEEP_LOADED = "5m"     # keep a model in memory between requests (loading takes a few seconds), then free it
 ASSISTANT_CTX = 8192   # how much the assistant sees at once (tokens): a page picture + its text, or a document
 
@@ -87,6 +93,15 @@ SETUP = {
                    "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2", 5_027_784_800),
                   ("Qwen/Qwen3-VL-8B-Instruct-GGUF", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf",
                    "c6ba85508d82f42590e6eb77d5340369ab6fecf107a7561d809523d8aa5f3bfd", 752_289_728)]},
+    # optional: reads Hindi handwriting, one line at a time. Its own licence (Indic Open Model License 1.0) allows
+    # business use, and asks to show HANDWRITING_CREDIT. Files: a llama.cpp copy of bodhan-ai/indic-ocr.
+    "handwriting": {
+        "model": HANDWRITING_MODEL, "about": "IndicOCR 0.8B (optional), for Hindi handwriting",
+        "template": QWEN_TEMPLATE, "stop": "<|im_end|>",
+        "files": [("Hansda/indic-ocr-GGUF", "IndicBlockOCR-Q8_0.gguf",
+                   "a6ad87756cc04cbb8ac3a35c94e067f7fec5c286feac3c1e67737c8b7395dc07", 830_956_992),
+                  ("Hansda/indic-ocr-GGUF", "mmproj-IndicBlockOCR-Q8_0.gguf",   # its picture reader
+                   "a848487c74efcc7a62fe969e8689f2805545b17cd68d5a0d8486b9d990289ab7", 115_923_136)]},
 }
 DEFAULT_SETUP = ("translation", "assistant")   # what a plain --setup installs
 
@@ -102,6 +117,9 @@ SUMMARY_PROMPT = (
 READ_PROMPT = ("Transcribe all the text on this document page exactly as written, line by line, including "
                "handwriting. Keep the original language and spelling. Write [?] for a word you cannot read. "
                "Output only the transcription.")
+LINE_FITS = 10         # letters that could fit in a stretch of line as long as the line is high (writing has fewer)
+LINE_PROMPT = ("Transcribe the text in this image. Write any mathematical expressions in LaTeX, using $...$ for "
+               "inline math and $$...$$ for display equations.")   # the prompt IndicOCR's own code uses, word for word
 
 
 def _program():
@@ -355,6 +373,33 @@ def read_page(png, model=ASSISTANT_MODEL):
     except RuntimeError:
         return None
     return text or None
+
+
+def read_line(png, model=HANDWRITING_MODEL):
+    """Read the picture of one line with the Hindi handwriting model. Returns (text, how sure 0-100), or ("", 0) when
+    its answer can't be used: longer than fits in the picture (on a smudge it can write a whole sentence that is not
+    there, or repeat itself), a formula, or a script other than Hindi and English (it knows many, and drifts into them
+    when it can't read a word). How sure: the average chance the model gave each piece of its answer. Raises
+    RuntimeError if Ollama does not answer."""
+    width, height = struct.unpack(">II", png[16:24])   # the picture's size, from the start of the PNG file
+    fits = 8 + int(LINE_FITS * width / height)
+    body = {"model": model, "stream": False, "think": False, "logprobs": True, "keep_alive": KEEP_LOADED,
+            "messages": [{"role": "user", "content": LINE_PROMPT, "images": [base64.b64encode(png).decode("ascii")]}],
+            "options": {"temperature": 0, "seed": 0, "num_predict": min(fits, 256), "num_ctx": 4096}}
+    try:
+        r = requests.post(f"{HOST}/api/chat", json=body, timeout=(5, 60))
+        r.raise_for_status()
+        data = r.json()
+    except (requests.RequestException, ValueError) as e:
+        raise RuntimeError(f"no answer from Ollama ({type(e).__name__})") from e
+    text = (data.get("message") or {}).get("content", "")
+    chances = [p["logprob"] for p in data.get("logprobs") or []]
+    # the letters of a neighbouring line can reach into the picture: the line itself is the longest one read
+    text = max((ln.strip() for ln in text.splitlines()), key=len, default="")
+    if not text or not chances or data.get("done_reason") != "stop" or len(text) > fits or "$" in text or any(
+            c.isalpha() and not (c.isascii() or "\u0900" <= c <= "\u097f") for c in text):
+        return "", 0.0
+    return text, 100 * math.exp(sum(chances) / len(chances))
 
 
 def _sha256(path):

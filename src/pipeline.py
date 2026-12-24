@@ -8,7 +8,8 @@ pipeline.py - the document pipeline (VERSION below changes whenever results chan
                 scanned / photo / garbled pages -> OpenCV clean-up -> the OCR LADDER:
                    a. Tesseract      (fast, ~1-2 s)           - most pages stop here
                    b. PaddleOCR      (AI, ~3-7 s)             - only if Tesseract is unsure
-                   c. TrOCR          (handwriting AI, per line) - only lines PaddleOCR is still unsure about
+                   c. IndicOCR       (Hindi handwriting AI, per line; optional, on this computer) and
+                      TrOCR          (English handwriting AI, per line) - only lines PaddleOCR is still unsure about
                    d. local AI       (Qwen3-VL, free, on this computer) - only if switched on and still unsure
                    e. flag for a person
   4. CONFIDENCE every result carries a score; unsure pages are flagged
@@ -34,7 +35,7 @@ import pymupdf
 
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
-VERSION = "1.9.2"  # bump when results change, so cached results from older code are not reused
+VERSION = "1.10"  # bump when results change, so cached results from older code are not reused
 
 # Ladder settings (chosen from src/benchmark.py results - see notes/decision_log.md)
 TESSERACT_GOOD_ENOUGH = 85     # page confidence at/above this -> stop after Tesseract ...
@@ -42,6 +43,8 @@ MIN_COVER = 0.8                # ... and only if its lines cover at least this s
 PADDLE_LINE_GOOD = 0.80        # PaddleOCR line score below this -> try the handwriting model
 REVIEW_BELOW = 75              # final page confidence below this -> flag for a person
 AI_READ_CONF = 80              # a page read by the local AI (which gives no score of its own) - flagged separately
+HINDI_READER = "IndicOCR (Hindi handwriting)"
+LINE_MARGIN = 0.22             # paper left around a line for it, as a share of the line's height (decision log)
 PADDLE_MAX_SIDE = 1800         # PaddleOCR reads a smaller picture: ~5x faster, same accuracy in tests
 READ_WORKERS = 4               # pages read at the same time (threads) by the app on a computer (decision log)
 BLANK_INK = 0.005              # a scanned page of plain paper with less ink than this (0.5%) may be an empty sheet;
@@ -546,6 +549,27 @@ def run_trocr(gray, line):
     return text, 100 * float(np.mean(probs)) if probs else 0.0
 
 
+def reread_hindi(gray, weak, lang):
+    """Read a page's unsure lines again with the Hindi handwriting model (IndicOCR, see local_ai.py). A new reading is
+    kept by the same rule as TrOCR's: when it is surer than PaddleOCR's by more than 5 points. On a page that was read
+    as English only a Hindi reading is kept; the other lines are left for TrOCR. Returns how many lines improved."""
+    import local_ai
+    better = 0
+    for ln in weak:
+        x0, y0, x1, y1 = (int(v) for v in ln["box"])
+        if y1 - y0 > 1.5 * (x1 - x0):   # writing that runs up the page's edge: the model reads level lines
+            continue
+        pad = max(8, int(LINE_MARGIN * (y1 - y0)))
+        crop = gray[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad]
+        with using_model(local_ai.HANDWRITING_MODEL):
+            text, conf = local_ai.read_line(png_bytes(crop))
+        if text and conf > ln["conf"] + 5 and (lang == "hin" or any(script_of(c) == "Devanagari" for c in text)):
+            # it writes fluent words even where it misreads them, so its lines always stay "check it"
+            ln.update(text=text, conf=min(conf, AI_READ_CONF - 1), source=HINDI_READER)
+            better += 1
+    return better
+
+
 def page_conf(lines):
     """Page confidence = average line confidence, weighted by line length."""
     if not lines:
@@ -835,8 +859,18 @@ def ocr_page(page, mode="Auto", lang="auto", ai_reread=False, learner=None):
             if mode == "PaddleOCR" or page_conf(paddle) >= page_conf(lines) or (
                     cover < MIN_COVER and page_conf(paddle) >= REVIEW_BELOW and paddle_cover > cover + 0.1):
                 lines = paddle
-    if mode == "Auto" and lang == "eng" and lines and lines[0]["source"] == "PaddleOCR":
+    if mode == "Auto" and lang in ("hin", "eng") and lines and lines[0]["source"] == "PaddleOCR":
         weak = [ln for ln in lines if ln["conf"] < 100 * PADDLE_LINE_GOOD]
+        import local_ai
+        if weak and local_ai.status(local_ai.HANDWRITING_MODEL)[0]:
+            t, w = time.time(), waited()
+            try:
+                steps.append(f"IndicOCR re-read {len(weak)} weak line(s), kept {reread_hindi(prep['gray'], weak, lang)}")
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"the Hindi handwriting model could not run ({type(e).__name__}), kept PaddleOCR's reading")
+            timings["IndicOCR"] = time.time() - t - (waited() - w)
+    if mode == "Auto" and lang == "eng" and lines and any(ln["source"] == "PaddleOCR" for ln in lines):
+        weak = [ln for ln in lines if ln["conf"] < 100 * PADDLE_LINE_GOOD and ln["source"] == "PaddleOCR"]
         if weak and not trocr_available():
             steps.append(f"{len(weak)} unsure line(s) kept as PaddleOCR read them (handwriting model not installed here)")
         elif weak:

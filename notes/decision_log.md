@@ -940,3 +940,35 @@ not affected; and an unsure value that is the only one found is still used, mark
 
 **Version 1.9.2.** The main fields are part of what the app shows and exports, so the version goes up. Nothing else
 the final test measures uses this code, and the fields score did not change, so the 11 Dec numbers (1.9) stand.
+
+## 2026-12-24 - Pipeline 1.10: a Hindi handwriting model for unsure lines (IndicOCR, optional)
+
+**Handwritten Hindi was the weakest point on the private business photos** (kept out of the repo): PaddleOCR finds the
+handwritten lines but misreads them, TrOCR reads only English, and Qwen3-VL 4B either gave up or wrote names that are
+not on the paper.
+*Chosen:* IndicOCR's line reader, 0.8B, from Bodhan AI / AI4Bharat (IIT Madras). Its makers report 77.6% of Hindi
+handwritten words right, the best of the open models in their own table; no independent test was found. Free, business
+use allowed (Indic Open Model License 1.0), which asks for the line "Built with IndicOCR from Bodhan AI / AI4Bharat" on
+the screen: it is shown in the reading settings and next to any text the model read. The official files need an account,
+so the setup takes a public llama.cpp copy (`Hansda/indic-ocr-GGUF`), pinned by fingerprint. It is optional
+(`python src/local_ai.py --setup handwriting`, 0.9 GB) and runs through Ollama; without it, and in the online demo, the
+ladder works as before.
+*How it is used:* after PaddleOCR, each line below 80% sure is read again, with paper left around it (22% of its
+height: the best of 0, 8, 15 and 22% on the 25 or so unsure lines of the private photos, so chosen on few lines). A new
+reading is kept by TrOCR's rule, more than 5 points surer than PaddleOCR's; there is no new limit for this. On a page
+read as English only a Hindi reading is kept, so printed Hindi on such pages is now read too; the rest goes to TrOCR.
+*Guards, each for something seen in testing:* on a smudge the model wrote a whole English sentence that is not there,
+so an answer longer than fits in the line's space is refused; so are answers in other scripts (it drifted into Bengali
+and Gujarati), formulas and cut-off answers. It can misread a name into another real-looking one, so its lines never
+count as sure: every field read from them is marked "check it".
+*Tested* in scratch copies:
+- the final test (79 pages, nothing learned yet): OCR 95.43% (1.9: 95.39%), scanned tables 84.9% (84.7%), everything
+  else the same; the text of all 20 samples is the same as with 1.9.2;
+- the private photos: one more field right (a handwritten date) and none lost. Of the four handwritten Hindi names and
+  goods, one is now right and one is a letter off; the other two are still wrong, and marked "check it" as before;
+- `check_tools.py` 14 of 14, and the app's screen with and without the online-demo setting.
+
+*Still not read:* handwriting PaddleOCR's text finder does not see at all (single digits, short initials), because this
+model only reads lines that were found. Two photos are too few to give an accuracy for Hindi handwriting.
+
+**Version 1.10**, because results change. The tables in `notes/results.md` are the 11 Dec run (1.9).

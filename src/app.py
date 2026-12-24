@@ -422,8 +422,10 @@ key, notes, page_counts = answer_key()
 # The local AI model for summaries and re-reading hard pages (Qwen3-VL through Ollama, see local_ai.py)
 if PUBLIC:
     ai_ok, ai_msg = False, "Local AI is switched off in this online demo (it needs a few GB of memory)."
+    hindi_ok = False
 else:
     ai_ok, ai_msg = LAI.status(LAI.ASSISTANT_MODEL)
+    hindi_ok = LAI.status(LAI.HANDWRITING_MODEL)[0]   # the optional Hindi handwriting model
 
 # ----------------------------------------------------------------- sidebar: document, settings, what it learned
 with st.sidebar:
@@ -460,6 +462,8 @@ with st.sidebar:
                                      "readers are below 75% sure. It takes longer, so it is used only for those pages.")
         if not ai_ok:
             st.caption(ai_msg)
+        if hindi_ok:
+            st.caption(f"✍️ Unsure lines in Hindi are read again by a Hindi handwriting model. {LAI.HANDWRITING_CREDIT}.")
     st.caption(f"{MODES[mode].split(' (')[0]} · {'auto language' if ocr_lang == 'auto' else P.LANG_NAMES[ocr_lang]}"
                f" · AI re-read {'on' if ai_reread else 'off'}")
     run = st.button("▶ Run pipeline", type="primary", width="stretch", disabled=not name or file_error is not None)
@@ -573,7 +577,7 @@ if file_error:
     st.stop()
 
 # ----------------------------------------------------------------- run (with cache)
-settings = {"mode": mode, "lang": ocr_lang, "ai_reread": ai_reread}
+settings = {"mode": mode, "lang": ocr_lang, "ai_reread": ai_reread, "hindi": hindi_ok}
 store = st.session_state.setdefault("runs", {})
 run_key = f"{doc_id}|{name}|{mode}|{ocr_lang}|{ai_reread}"
 if run or st.session_state.pop("run_now", False):
@@ -919,7 +923,8 @@ def show_page(r):
         st.markdown("##### Final text")
         if r.get("segments"):
             counts = pd.Series([sgm["source"] for sgm in r["segments"]]).value_counts()
-            st.caption("Lines from: " + " · ".join(f"{src} {n}" for src, n in counts.items()))
+            st.caption("Lines from: " + " · ".join(f"{src} {n}" for src, n in counts.items()) +
+                       (f" · {LAI.HANDWRITING_CREDIT}" if any(P.HINDI_READER in src for src in counts.index) else ""))
             st.code(r["final_text"], language=None, wrap_lines=True, height=min(420, 60 + 22 * len(r["segments"])))
             with st.expander("Line by line: where each line came from + confidence"):
                 st.dataframe(pd.DataFrame([{"Source": sgm["source"], "Confidence": f"{sgm['conf']:.0f}%",

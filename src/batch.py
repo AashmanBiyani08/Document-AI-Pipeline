@@ -30,6 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pipeline as P  # noqa: E402
 import export as EX  # noqa: E402
+import local_ai  # noqa: E402
 import fields as FL  # noqa: E402
 import summary as S  # noqa: E402
 import mask as M  # noqa: E402
@@ -74,7 +75,8 @@ def main():
             target = None
         else:
             translator = T.Translator()
-    settings = {"mode": mode, "lang": "auto", "ai_reread": False}
+    settings = {"mode": mode, "lang": "auto", "ai_reread": False,
+                "hindi": local_ai.status(local_ai.HANDWRITING_MODEL)[0]}
     rows, t_all = [], time.time()
     print(f"Processing {len(files)} file(s) from {folder} (OCR mode: {mode})\n")
     skipped, field_rows = [], []

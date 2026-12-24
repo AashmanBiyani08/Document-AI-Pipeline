@@ -249,10 +249,27 @@ def check_assistant():
     return ok, f"text match {score:.1f}% (target 90%+) | summary: {(summary or error or '')[:90]!r}"
 
 
+@check("Ollama + IndicOCR (optional): reads one Hindi line (sample_14)", "ollama")
+def check_hindi_handwriting():
+    import cv2
+    import local_ai
+    import pipeline as P
+    ready, msg = local_ai.status(local_ai.HANDWRITING_MODEL)
+    if not ready:
+        return True, "not set up, which is fine: it is optional (python src/local_ai.py --setup handwriting)"
+    gray = cv2.imread(page_png("sample_14.pdf"), cv2.IMREAD_GRAYSCALE)
+    line = max(P.run_paddle(gray, "hin"), key=lambda ln: ln["conf"] * (len(ln["text"]) > 20))
+    x0, y0, x1, y1 = (int(v) for v in line["box"])
+    text, conf = local_ai.read_line(P.png_bytes(gray[max(0, y0 - 8):y1 + 8, max(0, x0 - 8):x1 + 8]))
+    score = similarity(text, line["text"])
+    return score > 85, f"read {text!r} ({conf:.0f}% sure), {score:.0f}% the same as PaddleOCR's surest line"
+
+
 CHECKS = [check_opencv, check_tesseract_eng, check_tesseract_cleanup, check_tesseract_hin,
           check_tesseract_osd_clean, check_tesseract_osd,
           check_paddleocr, check_trocr, check_camelot_lattice, check_camelot_stream,
-          check_pdfplumber_table, check_translate, check_assistant]
+          check_pdfplumber_table, check_translate, check_assistant,
+          check_hindi_handwriting]
 
 
 def main():
